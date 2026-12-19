@@ -789,6 +789,24 @@ console.log(replies[0][0], replies[3][0], Array.from(replies[6]).join())`,
     expect(lines).toEqual(['0 1 0,0,7,0,0,0,0,0,0,0'])
   })
 
+  it('gives each socket a session of its own, whose rollback leaves the transactions of others', async () => {
+    const lines = await talk(
+      `const a = await connect()
+const b = await connect()
+await ask(a, packet(0, [3], 'CREATE TABLE t (x INT)'))
+await ask(a, packet(0, [3], 'START TRANSACTION'))
+await ask(a, packet(0, [3], 'INSERT INTO t VALUES (1)'))
+// b's write waits for a's transaction, which a's rollback ends without touching b.
+const waiting = ask(b, packet(0, [3], 'INSERT INTO t VALUES (2)'))
+await ask(a, packet(0, [3], 'ROLLBACK'))
+await waiting
+const [, , , row] = await ask(a, packet(0, [3], 'SELECT GROUP_CONCAT(x) FROM t'))
+console.log(row.toString('utf8', 1))`,
+      'mysql://root@localhost/app',
+    )
+    expect(lines).toEqual(['2'])
+  })
+
   it('tells in its OK and EOF packets whether a transaction is open, as drivers commit by it', async () => {
     const lines = await talk(
       `const socket = await connect()

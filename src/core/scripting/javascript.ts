@@ -9,7 +9,7 @@ import {
 } from 'quickjs-emscripten-core'
 
 import type { LuaRuntime, LuaValue } from '../lua/index.ts'
-import type { DatabaseError } from '../db/client.ts'
+import type { DatabaseConnection, DatabaseError } from '../db/client.ts'
 import { NodeSqliteError, type Row, type StatementMode } from '../db/nodesqlite.ts'
 import type { SqlValue } from '../db/sqlite.ts'
 import { pack, unpackObject, type MsgpackObject, type PackedValue } from '../engine/msgpack.ts'
@@ -114,6 +114,9 @@ export class JavaScriptRuntime implements ResourceRuntime {
   #builtinSource: QuickJSHandle | undefined
   /** The functions of SQL that node:sqlite defined, which SQLite calls as long as the runtime lives. */
   readonly #sqlFunctions: QuickJSHandle[] = []
+  /** The connections of the database of the sockets of drivers, by the ids js/node.js has them by. */
+  readonly #connections = new Map<number, DatabaseConnection>()
+  #nextConnection = 1
   /**
    * How deep the host is in calls into the context, which re-enter it as scripts call exports
    * and events of others that call back. Jobs of promises run as the outermost call returns, as
@@ -295,6 +298,9 @@ export class JavaScriptRuntime implements ResourceRuntime {
     }
     this.#resolveImport?.dispose()
     this.#builtinSource?.dispose()
+    // The database closes the connections of a resource that stops, rolling back their transactions.
+    for (const connection of this.#connections.values()) connection.release()
+    this.#connections.clear()
     this.#vm.dispose()
     this.#runtime.dispose()
   }
@@ -353,10 +359,23 @@ export class JavaScriptRuntime implements ResourceRuntime {
       const digest = digestOf(vm.getString(algorithm), this.#bytes(bytes))
       return digest === undefined ? vm.undefined : vm.newString(digest)
     })
-    define('databaseReady', () => (host.database?.() === undefined ? vm.false : vm.true))
-    define('runStatement', (sql, values) => {
-      const connection = host.database?.()
-      if (connection === undefined) throw new Error('The database is not open')
+    // Each socket of a driver is a connection of the database of its own, with its session and its
+    // transactions, as MariaDB gives them, until the socket closes.
+    define('openDatabase', () => {
+      const client = host.database?.()
+      if (client === undefined) return vm.undefined
+      const id = this.#nextConnection++
+      this.#connections.set(id, client.connection())
+      return vm.newNumber(id)
+    })
+    define('closeDatabase', (id) => {
+      const connection = this.#connections.get(vm.getNumber(id))
+      this.#connections.delete(vm.getNumber(id))
+      connection?.release()
+    })
+    define('runStatement', (id, sql, values) => {
+      const connection = this.#connections.get(vm.getNumber(id))
+      if (connection === undefined) throw new Error('The connection is closed')
       const given = JSON.parse(vm.getString(values)) as unknown[]
       try {
         return vm.newString(JSON.stringify(connection.statement(vm.getString(sql), given)))
@@ -365,8 +384,10 @@ export class JavaScriptRuntime implements ResourceRuntime {
         return vm.newString(JSON.stringify({ error: { message, errno, sqlState } }))
       }
     })
-    define('statementBlocked', (sql) =>
-      host.database?.()?.blocked(vm.getString(sql)) === true ? vm.true : vm.false,
+    define('statementBlocked', (id, sql) =>
+      this.#connections.get(vm.getNumber(id))?.blocked(vm.getString(sql)) === true
+        ? vm.true
+        : vm.false,
     )
     define('evalModule', (path, source) =>
       this.#evalModule(vm.getString(path), vm.getString(source)),

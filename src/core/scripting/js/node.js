@@ -1208,7 +1208,8 @@
     this.writable = true
     this.readable = true
     const open = () => {
-      if (!host.databaseReady()) return global.setTimeout(open, 50)
+      this.connection = host.openDatabase()
+      if (this.connection === undefined) return global.setTimeout(open, 50)
       this.emit('connect')
       return this.greet()
     }
@@ -1223,9 +1224,15 @@
     pause() {},
     resume() {},
     end() {
-      this.emit('close')
+      this.close()
     },
     destroy() {
+      this.close()
+    },
+    /** Closes the connection of the database, which rolls back its transaction, as MariaDB does for a client that leaves. */
+    close() {
+      if (this.connection !== undefined) host.closeDatabase(this.connection)
+      this.connection = undefined
       this.emit('close')
     },
     send(sequence, payloads) {
@@ -1289,7 +1296,7 @@
       while (this.commands.length > 0) {
         const next = this.commands[0]
         const sql = this.greeted ? this.sqlOf(next.payload) : undefined
-        if (sql !== undefined && host.statementBlocked(sql)) {
+        if (sql !== undefined && host.statementBlocked(this.connection, sql)) {
           next.since ??= host.clock()
           if (host.clock() - next.since < LOCK_WAIT_TIMEOUT) {
             if (!this.waiting) {
@@ -1342,7 +1349,7 @@
         case 0x17:
           return this.execute(sequence, reader)
         case 0x01:
-          return this.emit('close')
+          return this.close()
         case 0x19:
           return undefined
         default:
@@ -1381,7 +1388,7 @@
       this.reply(sequence, statement.sql, values, true)
     },
     reply(sequence, sql, values, binary) {
-      const result = JSON.parse(host.runStatement(sql, JSON.stringify(values)))
+      const result = JSON.parse(host.runStatement(this.connection, sql, JSON.stringify(values)))
       if (result.error !== undefined) {
         const { message, errno = 1064, sqlState = '42000' } = result.error
         return this.fail(sequence, errno, sqlState, message)

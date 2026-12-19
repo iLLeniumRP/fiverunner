@@ -506,7 +506,7 @@ export class Resource {
       wallClock: () => manager.wallClock(),
       files: manager.files,
       resourcePath: this.path,
-      database: () => manager.oxmysql?.scriptConnection(),
+      database: () => manager.oxmysql?.scriptClient(),
       ...(manager.nodeSqlite === undefined ? {} : { sqlite: manager.nodeSqlite }),
       ...(manager.lines === undefined ? {} : { lines: manager.lines }),
       diagnose: (message) => manager.output.diagnose(name, message),

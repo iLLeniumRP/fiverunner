@@ -11,7 +11,7 @@ import {
   type WatchdogOptions,
 } from '../lua/index.ts'
 import type { DirectValue } from '../natives/direct.ts'
-import type { DatabaseConnection } from '../db/client.ts'
+import type { DatabaseClient } from '../db/client.ts'
 import type { NodeSqlite } from '../db/nodesqlite.ts'
 import type { FileSystem } from '../engine/files.ts'
 import type { NativeCaller } from '../natives/invoker.ts'
@@ -125,8 +125,8 @@ export interface ScriptHost {
   log(channel: string, text: string): void
   /** Milliseconds since the epoch, by the wall clock of the process. */
   wallClock(): number
-  /** On servers, the connection to the database that the mysql2 of JavaScript resources reaches, once it is open. */
-  database?(): DatabaseConnection | undefined
+  /** On servers, the database that the drivers of JavaScript resources reach, once it is open: each socket of theirs is a connection of its own. */
+  database?(): DatabaseClient | undefined
   /** On servers, the databases of node:sqlite, if the host gave FiveRunner's SQLite. */
   readonly sqlite?: NodeSqlite
   /** The files of the process, as the fs module of JavaScript resources reaches them. */

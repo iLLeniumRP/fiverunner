@@ -410,7 +410,6 @@ const ROUND_TRIPS = 50
 export class OxMysql {
   readonly #host: OxMysqlHost
   #client: DatabaseClient | undefined
-  #scripts: DatabaseConnection | undefined
   #connecting = false
   /** The tokens of the connections the script of oxmysql asked for, which complete once it is connected. */
   readonly #connects: number[] = []
@@ -513,11 +512,10 @@ export class OxMysql {
     )
   }
 
-  /** The connection that JavaScript resources reach the database by, once it is open, which their drivers ask it to. */
-  scriptConnection(): DatabaseConnection | undefined {
+  /** The database that the drivers of JavaScript resources reach, once it is open, which their drivers ask it to. */
+  scriptClient(): DatabaseClient | undefined {
     if (this.#client === undefined) this.#open()
-    else this.#scripts ??= this.#client.connection()
-    return this.#scripts
+    return this.#client
   }
 
   /**
