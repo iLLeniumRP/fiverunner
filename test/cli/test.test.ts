@@ -260,6 +260,27 @@ Duration: 0.63 s
     })
   })
 
+  it('runs servers with another file of the project in place of server.cfg, when given --cfg', async () => {
+    const directory = write('server', {
+      'server.cfg': 'ensure bank\nensure broken',
+      'tests/server.cfg': 'ensure bank',
+      'resources/[local]/bank/fxmanifest.lua': MANIFEST,
+      'resources/[local]/bank/server.lua': `exports('balance', function() return 500 end)`,
+      'resources/[tools]/broken/fxmanifest.lua': MANIFEST,
+      'resources/[tools]/broken/server.lua': `error('a tool that only runs in game')`,
+      'tests/bank.test.lua': `it('starts the bank alone', function()
+        expect(exports.bank:balance()).toBe(500)
+        expect(GetResourceState('broken')).toBe('stopped')
+      end)`,
+    })
+    expect((await test(directory, ['--cfg', 'tests/server.cfg'])).code).toBe(0)
+    expect((await test(directory)).code).toBe(1)
+    const outside = await test(directory, ['--cfg', '../elsewhere.cfg'])
+    expect(outside.code).toBe(2)
+    expect(outside.stderr).toContain('--cfg needs a file of the server project')
+    expect((await test(directory, ['--cfg'])).stderr).toContain('--cfg needs a file')
+  })
+
   it('fails without test files, or without tests in them', async () => {
     const none = await test(bank({}))
     rmSync(join(root, 'bank'), { recursive: true })

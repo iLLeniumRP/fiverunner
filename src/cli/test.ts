@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import type { FileSource } from '../core/engine/index.ts'
@@ -21,6 +21,7 @@ the resources of the server.
 Options:
   -w, --watch     Run the tests again as files of the project change, until Ctrl+C
   --junit <file>  Write a JUnit report of the tests to the file
+  --cfg <file>    On a server, run this file of the project instead of server.cfg
   --coverage      Write the lines of Lua that the tests ran to coverage/lcov.info
   -h, --help      Show this help
 `
@@ -32,6 +33,17 @@ const LCOV = 'coverage/lcov.info'
 interface Reports {
   readonly junit: string | undefined
   readonly coverage: boolean
+  /** The file of the project that servers exec in place of server.cfg. */
+  readonly cfg: string | undefined
+}
+
+/** Takes `--name <value>` out of the arguments: its value (undefined when absent, null when the value is missing). */
+function option(args: string[], name: string): string | undefined | null {
+  const at = args.indexOf(name)
+  if (at === -1) return undefined
+  const value = args[at + 1]
+  args.splice(at, 2)
+  return value === undefined || value.startsWith('-') ? null : value
 }
 
 /** What the arguments of the command ask for that the project does not have. */
@@ -50,20 +62,28 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
     return 0
   }
   const watching = args.some((arg) => arg === '-w' || arg === '--watch')
-  const rest = args.filter((arg) => !['-w', '--watch', '--coverage'].includes(arg))
-  const at = rest.indexOf('--junit')
-  const junit = at === -1 ? undefined : rest[at + 1]
-  if (at !== -1 && (junit === undefined || junit.startsWith('-'))) {
-    host.stderr(`fiverunner: --junit needs a file\n\n${USAGE}`)
+  const paths = args.filter((arg) => !['-w', '--watch', '--coverage'].includes(arg))
+  const junit = option(paths, '--junit')
+  const cfg = option(paths, '--cfg')
+  for (const [name, value] of [
+    ['--junit', junit],
+    ['--cfg', cfg],
+  ] as const) {
+    if (value === null) {
+      host.stderr(`fiverunner: ${name} needs a file\n\n${USAGE}`)
+      return 2
+    }
+  }
+  const unknown = paths.find((arg) => arg.startsWith('-'))
+  if (unknown !== undefined) {
+    host.stderr(`fiverunner: unknown option ${unknown}\n\n${USAGE}`)
     return 2
   }
-  const paths = at === -1 ? rest : rest.toSpliced(at, 2)
-  const option = paths.find((arg) => arg.startsWith('-'))
-  if (option !== undefined) {
-    host.stderr(`fiverunner: unknown option ${option}\n\n${USAGE}`)
-    return 2
+  const reports = {
+    junit: junit ?? undefined,
+    coverage: args.includes('--coverage'),
+    cfg: cfg ?? undefined,
   }
-  const reports = { junit, coverage: args.includes('--coverage') }
   if (!watching) return runTests(paths, reports, host)
   const interrupted = host.interrupted().then(() => false)
   for (;;) {
@@ -88,15 +108,29 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
 /** Runs the tests of the project in the directory that the tool runs in, in `paths`, as test does once. */
 async function runTests(
   args: readonly string[],
-  { junit, coverage }: Reports,
+  { junit, coverage, cfg }: Reports,
   host: CliHost,
 ): Promise<number> {
-  const project = openProject(host.cwd)
-  if (project === undefined) {
+  const opened = openProject(host.cwd)
+  if (opened === undefined) {
     host.stderr(
       'fiverunner: there is no FiveM project here: a resource has an fxmanifest.lua or a __resource.lua, and a server a resources directory\n',
     )
     return 2
+  }
+  let project = opened
+  if (cfg !== undefined) {
+    const file = relative(host.cwd, resolve(host.cwd, cfg)).split(sep).join('/')
+    if (
+      opened.kind !== 'server' ||
+      file.startsWith('../') ||
+      isAbsolute(file) ||
+      !existsSync(join(host.cwd, file))
+    ) {
+      host.stderr(`fiverunner: --cfg needs a file of the server project: ${cfg}\n`)
+      return 2
+    }
+    project = { ...opened, commands: [`exec "${file}"`] }
   }
   let paths: string[]
   try {
