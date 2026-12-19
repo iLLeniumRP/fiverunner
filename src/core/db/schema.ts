@@ -121,6 +121,55 @@ function charsetOf(collation: string): string {
   return prefix === 'utf8' ? 'utf8mb3' : prefix
 }
 
+/** The most bytes of a character of each character set, for the length of keys. */
+const CHARSET_MAXLEN: Readonly<Record<string, number>> = {
+  utf8mb4: 4,
+  utf8mb3: 3,
+  ucs2: 2,
+  utf16: 4,
+  utf16le: 4,
+  utf32: 4,
+}
+
+/** The longest key InnoDB takes (DYNAMIC rows), in bytes. */
+const MAX_KEY_BYTES = 3072
+
+/**
+ * Whether InnoDB lets a foreign key column refer to `parent`: integers of the same type and sign, decimals of the same
+ * digits, CHAR and VARCHAR of any length in the same character set, other types of the same type.
+ */
+function referable(column: ColumnSchema, parent: ColumnSchema): boolean {
+  const a = column.type
+  const b = parent.type
+  const chars = /^(VAR)?CHAR$/
+  if (chars.test(a.name) && chars.test(b.name))
+    return charsetOf(column.collation) === charsetOf(parent.collation)
+  if (a.name !== b.name) return false
+  if (INTEGER_TYPES.has(a.name)) return (a.unsigned ?? false) === (b.unsigned ?? false)
+  if (a.name === 'DECIMAL')
+    return (
+      a.length === b.length &&
+      a.scale === b.scale &&
+      (a.unsigned ?? false) === (b.unsigned ?? false)
+    )
+  return true
+}
+
+/** The columns an expression names (without a table, as checks name them). */
+function columnsOf(expr: unknown, into = new Set<string>()): Set<string> {
+  if (Array.isArray(expr)) for (const item of expr) columnsOf(item, into)
+  else if (expr !== null && typeof expr === 'object') {
+    const node = expr as { kind?: unknown; name?: unknown }
+    if (node.kind === 'column' && typeof node.name === 'string') into.add(node.name.toLowerCase())
+    for (const value of Object.values(node)) columnsOf(value, into)
+  }
+  return into
+}
+
+/** Whether a column's foreign key changes it in place, which MariaDB does without running checks of it. */
+const changesInPlace = (key: ForeignKeySchema): boolean =>
+  key.onUpdate === 'CASCADE' || key.onUpdate === 'SET NULL' || key.onDelete === 'SET NULL'
+
 /** Whether a collation compares strings without their case, as those whose names end in _ci do. */
 export function isCaseInsensitive(collation: string): boolean {
   return /_ci$/i.test(collation)
@@ -626,13 +675,27 @@ class TableBuilder {
                   index.parts[i] !== undefined && sameName(index.parts[i]!.column, column),
               ),
             )
-          if (!formed) {
-            throw new SqlError(
-              1005,
-              'HY000',
-              `Can't create table \`${this.#context.schema}\`.\`${this.name}\` (errno: 150 "Foreign key constraint is incorrectly formed")`,
-            )
-          }
+          // Columns must have types the referenced ones take (InnoDB's "similar data types").
+          const typed =
+            formed &&
+            constraint.columns.every((column, i) => {
+              const own = this.column(column)!
+              const referencedColumn = parent.columns.find((existing) =>
+                sameName(existing.name, constraint.references.columns[i]!),
+              )!
+              return referable(own, referencedColumn)
+            })
+          if (!typed) throw this.#malformedForeignKey()
+        }
+        // SET NULL needs columns that can be NULL.
+        const setsNull =
+          constraint.references.onDelete === 'SET NULL' ||
+          constraint.references.onUpdate === 'SET NULL'
+        if (
+          setsNull &&
+          constraint.columns.some((column) => this.column(column)!.nullable === false)
+        ) {
+          throw this.#malformedForeignKey()
         }
         // MariaDB indexes the columns of a foreign key unless a key starts with them.
         const indexed = this.indexes.some((index) =>
@@ -671,6 +734,52 @@ class TableBuilder {
           expr: constraint.expr,
           sql: sql.slice(constraint.expr.start, constraint.expr.end),
         })
+      }
+    }
+  }
+
+  #malformedForeignKey(): SqlError {
+    return new SqlError(
+      1005,
+      'HY000',
+      `Can't create table \`${this.#context.schema}\`.\`${this.name}\` (errno: 150 "Foreign key constraint is incorrectly formed")`,
+    )
+  }
+
+  /**
+   * MariaDB's rules on the finished table: no check of a column that a foreign key changes in place (ON UPDATE
+   * CASCADE / SET NULL, ON DELETE SET NULL), and no key longer than 3072 bytes.
+   */
+  #checkConstraints(): void {
+    for (const check of this.checks) {
+      const named = columnsOf(check.expr)
+      for (const key of this.foreignKeys) {
+        if (!changesInPlace(key)) continue
+        const column = key.columns.find((name) => named.has(name.toLowerCase()))
+        if (column !== undefined) {
+          throw new SqlError(
+            1901,
+            'HY000',
+            `Function or expression '${this.column(column)?.name ?? column}' cannot be used in the CHECK clause of \`${check.name}\``,
+          )
+        }
+      }
+    }
+    for (const index of this.indexes) {
+      let bytes = 0
+      for (const part of index.parts) {
+        const column = this.column(part.column)
+        if (column === undefined) continue
+        const chars =
+          part.length ?? (/^(VAR)?CHAR$/.test(column.type.name) ? column.type.length : undefined)
+        if (chars !== undefined) bytes += chars * (CHARSET_MAXLEN[charsetOf(column.collation)] ?? 1)
+      }
+      if (bytes > MAX_KEY_BYTES) {
+        throw new SqlError(
+          1071,
+          '42000',
+          `Specified key was too long; max key length is ${MAX_KEY_BYTES} bytes`,
+        )
       }
     }
   }
@@ -716,6 +825,7 @@ class TableBuilder {
 
   build(): TableSchema {
     this.checkAutoIncrement()
+    this.#checkConstraints()
     // MariaDB orders keys: the primary key, unique keys of NOT NULL columns, other unique keys, then the rest.
     const rank = (index: IndexSchema): number => {
       if (index.kind === 'PRIMARY') return 0
@@ -819,6 +929,15 @@ export function alterTableSchema(
   const builder = TableBuilder.of(table, context)
   const missing = (kind: string, name: string) =>
     new SqlError(1091, '42000', `Can't DROP ${kind} \`${name}\`; check that it exists`)
+  // MariaDB alters the table as a whole: a foreign key dropped anywhere in the statement frees its columns and keys.
+  const droppedKeys = new Set(
+    actions.flatMap((action) =>
+      action.kind === 'dropForeignKey' || action.kind === 'dropConstraint'
+        ? [action.name.toLowerCase()]
+        : [],
+    ),
+  )
+  const droppedIndexes: string[] = []
   for (const action of actions) {
     switch (action.kind) {
       case 'addColumn': {
@@ -897,6 +1016,18 @@ export function alterTableSchema(
             "You can't delete all columns with ALTER TABLE; use DROP TABLE instead",
           )
         }
+        const keyOfColumn = builder.foreignKeys.find(
+          (key) =>
+            !droppedKeys.has(key.name.toLowerCase()) &&
+            key.columns.some((column) => sameName(column, existing.name)),
+        )
+        if (keyOfColumn !== undefined) {
+          throw new SqlError(
+            1828,
+            'HY000',
+            `Cannot drop column '${existing.name}': needed in a foreign key constraint '${keyOfColumn.name}'`,
+          )
+        }
         builder.columns = builder.columns.filter((column) => column !== existing)
         // Keys lose the column, and go with their last.
         builder.indexes = builder.indexes
@@ -905,9 +1036,7 @@ export function alterTableSchema(
             parts: index.parts.filter((part) => !sameName(part.column, existing.name)),
           }))
           .filter((index) => index.parts.length > 0)
-        builder.foreignKeys = builder.foreignKeys.filter(
-          (key) => !key.columns.some((column) => sameName(column, existing.name)),
-        )
+        // A foreign key of the column is dropped by its own action of the statement (else MariaDB refused above).
         break
       }
       case 'dropPrimaryKey':
@@ -921,6 +1050,7 @@ export function alterTableSchema(
           throw missing('INDEX', action.name)
         }
         builder.indexes = builder.indexes.filter((index) => index !== existing)
+        droppedIndexes.push(existing.name)
         break
       }
       case 'dropForeignKey': {
@@ -985,6 +1115,24 @@ export function alterTableSchema(
       case 'renameTable':
       case 'none':
         break
+    }
+  }
+  // A dropped key that a remaining foreign key needed (no other key starts with its columns).
+  if (droppedIndexes.length > 0) {
+    const unindexed = builder.foreignKeys.some(
+      (key) =>
+        !builder.indexes.some((index) =>
+          key.columns.every(
+            (column, i) => index.parts[i] !== undefined && sameName(index.parts[i]!.column, column),
+          ),
+        ),
+    )
+    if (unindexed) {
+      throw new SqlError(
+        1553,
+        'HY000',
+        `Cannot drop index '${droppedIndexes[0]}': needed in a foreign key constraint`,
+      )
     }
   }
   return builder.build()

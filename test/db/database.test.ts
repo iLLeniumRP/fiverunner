@@ -77,6 +77,74 @@ describe('Tables', () => {
     )
   })
 
+  it('refuse what MariaDB refuses of foreign keys, checks and key lengths', async () => {
+    const db = await connection(
+      'CREATE TABLE p (id INT UNSIGNED PRIMARY KEY, name VARCHAR(20) UNIQUE, code VARCHAR(20) CHARACTER SET latin1 UNIQUE)',
+    )
+    const malformed =
+      'Can\'t create table `test`.`c` (errno: 150 "Foreign key constraint is incorrectly formed")'
+    // Columns of other types or signs, strings of another character set.
+    expect(error(db, 'CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (id))')).toBe(
+      malformed,
+    )
+    expect(
+      error(db, 'CREATE TABLE c (pid BIGINT UNSIGNED, FOREIGN KEY (pid) REFERENCES p (id))'),
+    ).toBe(malformed)
+    expect(error(db, 'CREATE TABLE c (n VARCHAR(20), FOREIGN KEY (n) REFERENCES p (code))')).toBe(
+      malformed,
+    )
+    // SET NULL of a NOT NULL column.
+    expect(
+      error(
+        db,
+        'CREATE TABLE c (pid INT UNSIGNED NOT NULL, FOREIGN KEY (pid) REFERENCES p (id) ON DELETE SET NULL)',
+      ),
+    ).toBe(malformed)
+    // No check of a column that a foreign key changes in place.
+    expect(
+      error(
+        db,
+        'CREATE TABLE c (pid INT UNSIGNED, CONSTRAINT one CHECK (pid > 0), FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE)',
+      ),
+    ).toBe("Function or expression 'pid' cannot be used in the CHECK clause of `one`")
+    expect(
+      error(
+        db,
+        'CREATE TABLE c (pid INT UNSIGNED CHECK (pid > 0), FOREIGN KEY (pid) REFERENCES p (id) ON DELETE SET NULL)',
+      ),
+    ).toBe("Function or expression 'pid' cannot be used in the CHECK clause of `pid`")
+    ok(
+      db,
+      'CREATE TABLE c2 (pid INT UNSIGNED, FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE)',
+    )
+    expect(error(db, 'ALTER TABLE c2 ADD CONSTRAINT two CHECK (pid IS NOT NULL)')).toBe(
+      "Function or expression 'pid' cannot be used in the CHECK clause of `two`",
+    )
+    // Keys of at most 3072 bytes.
+    expect(error(db, 'CREATE TABLE k (a VARCHAR(500), b VARCHAR(500), KEY (a, b))')).toBe(
+      'Specified key was too long; max key length is 3072 bytes',
+    )
+    // Columns and keys a foreign key needs stay, unless the statement drops the foreign key too.
+    ok(
+      db,
+      'CREATE TABLE d (id INT, pid INT UNSIGNED, KEY by_pid (pid), CONSTRAINT d_fk FOREIGN KEY (pid) REFERENCES p (id))',
+    )
+    expect(error(db, 'ALTER TABLE d DROP COLUMN pid')).toBe(
+      "Cannot drop column 'pid': needed in a foreign key constraint 'd_fk'",
+    )
+    expect(error(db, 'ALTER TABLE d DROP INDEX by_pid')).toBe(
+      "Cannot drop index 'by_pid': needed in a foreign key constraint",
+    )
+    ok(db, 'ALTER TABLE d DROP INDEX by_pid, ADD INDEX by_pid_id (pid, id)')
+    ok(db, 'ALTER TABLE d DROP COLUMN pid, DROP FOREIGN KEY d_fk')
+    // What MariaDB takes: lengths may differ, CHAR and VARCHAR mix, ON DELETE CASCADE with a check, short keys.
+    ok(
+      db,
+      'CREATE TABLE ok1 (pid INT UNSIGNED NOT NULL, n CHAR(5), CHECK (pid > 0), FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE, FOREIGN KEY (n) REFERENCES p (name))',
+    )
+    ok(db, 'CREATE TABLE ok2 (a VARCHAR(255), b VARCHAR(500), PRIMARY KEY (a, b))')
+  })
+
   it('have generated columns, which SHOW CREATE TABLE and SHOW COLUMNS show', async () => {
     const db = await connection(
       "CREATE TABLE t (a INT, b INT AS (a * 2) STORED, c VARCHAR(20) GENERATED ALWAYS AS (CONCAT('a', a)) VIRTUAL)",
@@ -559,13 +627,18 @@ describe('Queries', () => {
       'SELECT g.name, JSON_ARRAYAGG(CONVERT(gg.label USING utf8mb4) ORDER BY gg.grade) AS grades FROM g JOIN gg ON g.name = gg.`group` GROUP BY g.name',
     ) as [[string, string]]
     expect([name, JSON.parse(grades)]).toEqual(['police', ['Cadet', 'Officer', 'Sergeant']])
-    expect(JSON.parse(value(db, 'SELECT JSON_ARRAYAGG(grade ORDER BY grade DESC) FROM gg') as string)).toEqual([3, 2, 1])
+    expect(
+      JSON.parse(value(db, 'SELECT JSON_ARRAYAGG(grade ORDER BY grade DESC) FROM gg') as string),
+    ).toEqual([3, 2, 1])
   })
 
   it('match LIKE patterns with characters that regular expressions treat specially', async () => {
     const db = await connection()
     expect(
-      rows(db, "SELECT 'illenium-police:front' LIKE 'illenium-%:%', 'a/b' LIKE 'a/%', 'a-b' LIKE 'a!-b' ESCAPE '!', 'a.b' LIKE 'a_b', 'axb' LIKE 'a.b'"),
+      rows(
+        db,
+        "SELECT 'illenium-police:front' LIKE 'illenium-%:%', 'a/b' LIKE 'a/%', 'a-b' LIKE 'a!-b' ESCAPE '!', 'a.b' LIKE 'a_b', 'axb' LIKE 'a.b'",
+      ),
     ).toEqual([[1, 1, 1, 1, 0]])
   })
 
