@@ -1386,23 +1386,28 @@
         const { message, errno = 1064, sqlState = '42000' } = result.error
         return this.fail(sequence, errno, sqlState, message)
       }
+      // The status of the session, as OK and EOF packets carry it: in a transaction or not, which mariadb's
+      // driver reads to send COMMIT and ROLLBACK, and autocommit.
+      const status = Buffer.from([result.serverStatus & 255, result.serverStatus >> 8])
       if (result.columns === undefined) {
         const payload = Buffer.concat([
           Buffer.from([0]),
           lengthEncoded(result.affectedRows),
           lengthEncoded(result.insertId),
-          Buffer.from([2, 0, 0, 0]),
+          status,
+          Buffer.from([0, 0]),
         ])
         return this.send(sequence + 1, [payload])
       }
       const { columns, rows } = result
       const encode = binary ? binaryRow : textRow
+      const eof = Buffer.concat([Buffer.from([0xfe, 0, 0]), status])
       return this.send(sequence + 1, [
         lengthEncoded(columns.length),
         ...columns.map(columnDefinition),
         EOF,
         ...rows.map((row) => encode(row, columns)),
-        EOF,
+        eof,
       ])
     },
   })

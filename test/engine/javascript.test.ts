@@ -789,6 +789,21 @@ console.log(replies[0][0], replies[3][0], Array.from(replies[6]).join())`,
     expect(lines).toEqual(['0 1 0,0,7,0,0,0,0,0,0,0'])
   })
 
+  it('tells in its OK and EOF packets whether a transaction is open, as drivers commit by it', async () => {
+    const lines = await talk(
+      `const socket = await connect()
+const status = async (sql) => {
+  const replies = await ask(socket, packet(0, [3], sql))
+  const last = replies[replies.length - 1]
+  return last[0] === 0xfe ? last.readUInt16LE(3) : last.readUInt16LE(last.length - 4)
+}
+console.log(await status('START TRANSACTION'), await status('SELECT 1'), await status('COMMIT'), await status('SELECT 1'))`,
+      'mysql://root@localhost/app',
+    )
+    // SERVER_STATUS_IN_TRANS is 1, SERVER_STATUS_AUTOCOMMIT 2.
+    expect(lines).toEqual(['3 3 2 2'])
+  })
+
   it('keeps statements waiting for the transactions of other connections, for 50 seconds at most', async () => {
     let other: DatabaseConnection | undefined
     const lines = await talk(

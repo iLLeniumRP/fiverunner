@@ -94,13 +94,17 @@ export interface StatementColumn {
   readonly binary: boolean
 }
 
-/** What DatabaseConnection.statement gives. */
-export type StatementResult =
+/**
+ * What DatabaseConnection.statement gives, with the status of the session after it, as the OK and EOF packets
+ * of the protocol carry it: drivers such as mariadb's send COMMIT only while it says a transaction is open.
+ */
+export type StatementResult = { readonly serverStatus: number } & (
   | {
       readonly columns: readonly StatementColumn[]
       readonly rows: readonly (string | null)[][]
     }
   | { readonly affectedRows: number; readonly insertId: number }
+)
 
 /** A database, as oxmysql's pool of mysql2 connects to it. */
 export interface DatabaseClient {
@@ -190,11 +194,17 @@ class SqliteConnection implements DatabaseConnection {
     const bound = values.map(boundValue)
     try {
       const result = this.#connection.execute(sql, bound)
+      const { serverStatus } = this.#connection
       if (result.kind !== 'rows') {
-        return { affectedRows: result.affectedRows, insertId: Number(result.insertId) }
+        return {
+          serverStatus,
+          affectedRows: result.affectedRows,
+          insertId: Number(result.insertId),
+        }
       }
       const { zone } = this.#client
       return {
+        serverStatus,
         columns: result.fields.map(({ name, type: { field, decimals, unsigned, binary } }) => ({
           name,
           field,
