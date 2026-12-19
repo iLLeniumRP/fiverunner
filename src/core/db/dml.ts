@@ -343,12 +343,17 @@ function generate(
   return changed
 }
 
-/** A scope in which the columns of a table are what a row of VALUES gives them so far: their defaults, until values are given. */
+/**
+ * A scope in which the columns of a table are what a row of VALUES gives them so far: their
+ * defaults, until values are given. A default is compiled only when a value reads it, as its
+ * string is a parameter that the row's SQL must then refer to.
+ */
 function valuesScope(compiler: Compiler, table: TableSchema): Scope {
   const scope = new Scope([])
   scope.table = table
-  for (const column of table.columns) {
-    scope.assigned.set(column.name.toLowerCase(), compiler.columnDefault(column))
+  scope.unassigned = (key) => {
+    const column = table.columns.find((candidate) => candidate.name.toLowerCase() === key)
+    return column === undefined ? undefined : compiler.columnDefault(column)
   }
   return scope
 }

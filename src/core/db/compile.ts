@@ -148,6 +148,22 @@ export class Scope {
   }[] = []
   /** Columns whose values an UPDATE already assigned, which later assignments read as assigned. */
   readonly assigned = new Map<string, Compiled>()
+  /**
+   * The value of a column that `assigned` does not hold yet, compiled when an expression first reads
+   * it: INSERT's defaults, whose strings are parameters, which SQLite refuses when its SQL does not
+   * refer to them.
+   */
+  unassigned: ((key: string) => Compiled | undefined) | undefined
+
+  /** The value `assigned` holds of a column, or the one `unassigned` compiles of it, which it then holds. */
+  assignedValue(key: string): Compiled | undefined {
+    const assigned = this.assigned.get(key)
+    if (assigned !== undefined || this.unassigned === undefined) return assigned
+    const compiled = this.unassigned(key)
+    if (compiled !== undefined) this.assigned.set(key, compiled)
+    return compiled
+  }
+
   /** The values of VALUES(column) in ON DUPLICATE KEY UPDATE, by column. */
   values: ReadonlyMap<string, Compiled> | undefined
   /** Whether aggregates are allowed, which they are not in WHERE and ON. */
@@ -1112,7 +1128,7 @@ export class Compiler {
     })
     if (expr.table === undefined) {
       const key = expr.name.toLowerCase()
-      const assigned = scope.assigned.get(key)
+      const assigned = scope.assignedValue(key)
       if (assigned !== undefined) return assigned
       if (aliases === 'first') {
         const alias = scope.aliases.find((candidate) => sameName(candidate.name, expr.name))
@@ -1143,7 +1159,8 @@ export class Compiler {
       if (source === undefined) continue
       const column = source.columns.find((candidate) => sameName(candidate.name, expr.name))
       if (column === undefined) break
-      const assigned = current === scope ? scope.assigned.get(column.name.toLowerCase()) : undefined
+      const assigned =
+        current === scope ? scope.assignedValue(column.name.toLowerCase()) : undefined
       return assigned ?? fromColumn(column)
     }
     throw new SqlError(1054, '42S22', `Unknown column '${shown}' in '${clause}'`)

@@ -615,6 +615,21 @@ describe('Queries', () => {
     expect(rows(db, 'SELECT s.total FROM (SELECT SUM(a) AS total FROM big) AS s')).toEqual([['5']])
   })
 
+  it('give string and ENUM defaults to the columns INSERT leaves out, also with no string of its own', async () => {
+    const db = await connection(
+      "CREATE TABLE t (a INT, b VARCHAR(5) NOT NULL DEFAULT 'x', c ENUM('owner', 'member') NOT NULL DEFAULT 'member')",
+    )
+    ok(db, 'INSERT INTO t (a) VALUES (1)')
+    ok(db, 'INSERT IGNORE INTO t (a) VALUES (?), (?)', [2, 3])
+    ok(db, 'INSERT INTO t (a, b) VALUES (4, CONCAT(b, LEFT(c, 1)))')
+    expect(rows(db, 'SELECT a, b, c FROM t ORDER BY a')).toEqual([
+      [1, 'x', 'member'],
+      [2, 'x', 'member'],
+      [3, 'x', 'member'],
+      [4, 'xm', 'member'],
+    ])
+  })
+
   it('order JSON_ARRAYAGG by its own ORDER BY, as ox_core reads group grades', async () => {
     const db = await connection(
       'CREATE TABLE g (name VARCHAR(20))',
