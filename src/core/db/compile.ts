@@ -73,6 +73,8 @@ export interface Field {
   readonly orgTable: string
   readonly orgName: string
   readonly type: Type
+  /** Whether its values are JSON, as those of JSON columns and of JSON's functions are, which MariaDB's extended metadata tells drivers. */
+  readonly json?: boolean
 }
 
 /** A query compiled for SQLite: its SQL, the values of its parameters, and the columns of its rows. */
@@ -404,6 +406,7 @@ export class Compiler {
     const fields = left.fields.map((field, i) => ({
       ...field,
       type: aggregateType([field.type, right.fields[i]!.type]),
+      json: field.json === true && right.fields[i]!.json === true,
     }))
     const wrap = (part: string) =>
       /^\s*WITH\b/i.test(part) || / ORDER BY | LIMIT /.test(part) ? `SELECT * FROM (${part})` : part
@@ -463,6 +466,7 @@ export class Compiler {
             orgTable: column.orgTable,
             orgName: column.orgName,
             type: column.type,
+            json: column.json,
           })
           columns.push(compiled)
           aliases.push({ name: column.name, compiled, position: columns.length })
@@ -484,6 +488,7 @@ export class Compiler {
         orgTable: compiled.column?.orgTable ?? '',
         orgName: compiled.column?.orgName ?? '',
         type: compiled.type,
+        json: compiled.json === true,
       })
       columns.push(compiled)
       aliases.push({ name, compiled, position: columns.length })

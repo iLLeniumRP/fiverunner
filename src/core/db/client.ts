@@ -4,7 +4,7 @@ import { SqlError } from './lexer.ts'
 import { parseScript, type ScriptStatement } from './parser.ts'
 import type { SqlValue } from './sqlite.ts'
 import { format } from './sqlstring.ts'
-import type { FieldType } from './types.ts'
+import type { FieldType, Type } from './types.ts'
 import { protocolText, readValue, type JsValue, type ReadMode } from './values.ts'
 
 /** An error of a statement, as mysql2 gives them: with MariaDB's code, number and SQL state, and the SQL. */
@@ -92,6 +92,25 @@ export interface StatementColumn {
   readonly decimals: number
   readonly unsigned: boolean
   readonly binary: boolean
+  /**
+   * The length the protocol gives the column, which drivers read: in bytes for strings, of the
+   * utf8 the port of MySQL tells them, and the display width for numbers, by which mariadb's
+   * reads TINYINT(1) as booleans.
+   */
+  readonly length: number
+  /** Whether its values are JSON, which MariaDB's extended metadata gives as the format json. */
+  readonly json: boolean
+}
+
+/** The most bytes a character of utf8 (utf8mb3) takes, the character set the port of MySQL gives strings. */
+const UTF8_MAX_BYTES = 3
+
+/** The length of a column as MariaDB's protocol gives it, in 32 bits. */
+function protocolLength({ field, length, binary }: Type): number {
+  // Texts and blobs of no known length are as long as LONGTEXT.
+  if (field === 'BLOB' && length === 0) return 0xffffffff
+  const text = (field === 'BLOB' || field === 'VAR_STRING' || field === 'STRING') && binary !== true
+  return Math.min(text ? length * UTF8_MAX_BYTES : length, 0xffffffff)
 }
 
 /**
@@ -205,12 +224,14 @@ class SqliteConnection implements DatabaseConnection {
       const { zone } = this.#client
       return {
         serverStatus,
-        columns: result.fields.map(({ name, type: { field, decimals, unsigned, binary } }) => ({
+        columns: result.fields.map(({ name, type, json }) => ({
           name,
-          field,
-          decimals,
-          unsigned: unsigned === true,
-          binary: binary === true || field === 'BIT',
+          field: type.field,
+          decimals: type.decimals,
+          unsigned: type.unsigned === true,
+          binary: type.binary === true || type.field === 'BIT',
+          length: protocolLength(type),
+          json: json === true,
         })),
         rows: result.rows.map((row) =>
           result.fields.map(({ type }, i) => protocolText(row[i] ?? null, type, zone)),

@@ -1081,7 +1081,20 @@
   /* The port of MySQL, where FiveRunner's database answers, as bundles carry mysql2 with them. */
 
   const MYSQL_PORT = 3306
-  const CAPABILITIES = 0x1 | 0x2 | 0x4 | 0x8 | 0x200 | 0x2000 | 0x8000 | 0x20000 | 0x40000 | 0x80000
+  /**
+   * The capabilities of the server, as MariaDB's: without CLIENT_MYSQL (1), which tells clients that
+   * the 4 bytes before the second part of the salt are MariaDB's extended capabilities.
+   */
+  const CAPABILITIES = 0x2 | 0x4 | 0x8 | 0x200 | 0x2000 | 0x8000 | 0x20000 | 0x40000 | 0x80000
+  /** CLIENT_MYSQL, which clients of MySQL such as mysql2 send, and those of MariaDB do not. */
+  const CLIENT_MYSQL = 0x1
+  /**
+   * MariaDB's extended capabilities, of the bits above 32: MARIADB_CLIENT_EXTENDED_METADATA (1 << 35),
+   * with which column definitions carry the format json of JSON columns, which mariadb's driver parses
+   * the values of.
+   */
+  const EXTENDED_METADATA = 1 << 3
+  const EXTENDED_CAPABILITIES = EXTENDED_METADATA
   const FIELD_TYPES = {
     TINY: 1,
     SHORT: 2,
@@ -1183,15 +1196,28 @@
   const placeholders = (sql) =>
     sql.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`/g, '').split('?').length - 1
 
-  function columnDefinition({ name, field, decimals, unsigned, binary }) {
+  /** The extended metadata of a column, as MariaDB gives it to clients that asked: the format json of JSON's, or none. */
+  const JSON_METADATA = Buffer.concat([Buffer.from([6, 1]), encodedText('json')])
+  const NO_METADATA = Buffer.from([0])
+
+  /**
+   * The definition of a column, with its length, and its extended metadata for clients that asked
+   * for it, as MariaDB writes them.
+   */
+  function columnDefinition(
+    { name, field, decimals, unsigned, binary, length = 0xffffff, json = false },
+    extendedMetadata,
+  ) {
     const tail = Buffer.alloc(13)
     tail[0] = 12
     tail.writeUInt16LE(TEXT_FIELDS.includes(field) && !binary ? 33 : 63, 1)
-    tail.writeUInt32LE(0xffffff, 3)
+    tail.writeUInt32LE(length, 3)
     tail[7] = FIELD_TYPES[field]
     tail.writeUInt16LE((unsigned ? 0x20 : 0) | (binary ? 0x80 : 0), 8)
     tail[10] = Math.min(decimals, 31)
-    return Buffer.concat(['def', '', '', '', name, name].map(encodedText).concat(tail))
+    const names = ['def', '', '', '', name, name].map(encodedText)
+    const metadata = extendedMetadata ? [json ? JSON_METADATA : NO_METADATA] : []
+    return Buffer.concat([...names, ...metadata, tail])
   }
 
   /** Milliseconds a statement waits for the lock of another connection's transaction: innodb_lock_wait_timeout, 50 s. */
@@ -1265,7 +1291,11 @@
         (CAPABILITIES >> 16) & 255,
         (CAPABILITIES >> 24) & 255,
         21,
-        ...new Array(10).fill(0),
+        ...new Array(6).fill(0),
+        EXTENDED_CAPABILITIES & 255,
+        (EXTENDED_CAPABILITIES >> 8) & 255,
+        (EXTENDED_CAPABILITIES >> 16) & 255,
+        (EXTENDED_CAPABILITIES >> 24) & 255,
         ...salt.subarray(8),
         0,
         ...Buffer.from('mysql_native_password'),
@@ -1338,6 +1368,11 @@
       // The first packet of a connection is the response to the greeting, whatever its password.
       if (!this.greeted) {
         this.greeted = true
+        // Clients of MariaDB send their extended capabilities after the 19 bytes of filler that
+        // follow their capabilities, their largest packet and their character set.
+        const mariadb = payload.length >= 32 && (payload.readUInt32LE(0) & CLIENT_MYSQL) === 0
+        const extended = mariadb ? payload.readUInt32LE(28) & EXTENDED_CAPABILITIES : 0
+        this.extendedMetadata = (extended & EXTENDED_METADATA) !== 0
         return this.send(sequence + 1, [OK])
       }
       const reader = new Reader(payload)
@@ -1367,7 +1402,10 @@
       const head = Buffer.alloc(12)
       head.writeUInt32LE(id, 1)
       head.writeUInt16LE(count, 7)
-      const parameter = columnDefinition({ name: '?', field: 'VAR_STRING', decimals: 0 })
+      const parameter = columnDefinition(
+        { name: '?', field: 'VAR_STRING', decimals: 0 },
+        this.extendedMetadata,
+      )
       const parameters = new Array(count).fill(parameter)
       this.send(sequence + 1, [head, ...parameters, ...(count > 0 ? [EOF] : [])])
     },
@@ -1411,7 +1449,7 @@
       const eof = Buffer.concat([Buffer.from([0xfe, 0, 0]), status])
       return this.send(sequence + 1, [
         lengthEncoded(columns.length),
-        ...columns.map(columnDefinition),
+        ...columns.map((column) => columnDefinition(column, this.extendedMetadata)),
         EOF,
         ...rows.map((row) => encode(row, columns)),
         eof,

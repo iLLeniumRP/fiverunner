@@ -617,9 +617,10 @@ export class ResourceManager {
       complete: (token, ok, value) => {
         const resource = this.getResource('oxmysql', false)
         if (resource === undefined) return
+        // The value comes packed, which the script hands functions of other runtimes as it is.
         this.events.trigger(
           OXMYSQL_EVENT,
-          packObject(msgpackOfJs([token, ok, value])),
+          packObject(msgpackOfJs([token, ok, packObject(msgpackOfJs(value))])),
           '',
           resource,
         )

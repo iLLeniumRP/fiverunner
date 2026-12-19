@@ -89,7 +89,10 @@ export function oxmysqlNatives(): NativeDefinition<NativeContext>[] {
               throw new NativeError(`FiveRunner's oxmysql has no operation ${String(method)}`)
           }
         }
-        return packObject(msgpackOfJs(oxmysql.start(operation)))
+        const [token, later, ...result] = oxmysql.start(operation)
+        // The result comes packed, which the script hands functions of other runtimes as it is.
+        const completed = result.length === 0 ? [] : [result[0], packObject(msgpackOfJs(result[1]))]
+        return packObject(msgpackOfJs([token, later, ...completed]))
       },
     ),
   ]

@@ -393,6 +393,45 @@ end)
     ])
   })
 
+  it('gives JavaScript the rows it gives, with their null columns, in the order of their columns', async () => {
+    const proc = await server()
+    proc
+      .add('app', {
+        'fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\ndependency 'oxmysql'\nserver_script 'main.js'\n`,
+        'main.js': `const { oxmysql } = exports
+const show = (value) => JSON.stringify(value) ?? String(value)
+;(async () => {
+  console.log('ready', await oxmysql.awaitConnection())
+  await oxmysql.query_async('CREATE TABLE t (id INT, a TEXT, b INT, c TEXT)')
+  await oxmysql.insert_async('INSERT INTO t VALUES (1, NULL, 2, NULL)')
+  oxmysql.query('SELECT * FROM t', [], (rows) => console.log('callback', show(rows)))
+  oxmysql.scalar('SELECT a FROM t', [], (value) => console.log('scalar callback', show(value)))
+  console.log('query', show(await oxmysql.query_async('SELECT * FROM t')))
+  console.log('single', show(await oxmysql.single_async('SELECT c, b, a FROM t')))
+  console.log('scalar', show(await oxmysql.scalar_async('SELECT a FROM t')))
+  console.log('execute', show(await oxmysql.rawExecute_async('SELECT a, id FROM t WHERE id = ?', [1])))
+  await oxmysql.query_async('SELECT nope').catch((error) => console.log('error', error))
+  console.log('done')
+})()`,
+      })
+      .start()
+    const lines = await proc.run('done')
+    expect(lines.filter((line) => line.startsWith('[script:app]'))).toEqual([
+      '[script:app] ready true',
+      '[script:app] callback [{"id":1,"a":null,"b":2,"c":null}]',
+      '[script:app] scalar callback null',
+      '[script:app] query [{"id":1,"a":null,"b":2,"c":null}]',
+      '[script:app] single {"c":null,"b":2,"a":null}',
+      '[script:app] scalar null',
+      '[script:app] execute [{"a":null,"id":1}]',
+      '[script:app] error app was unable to execute a query!',
+      '[script:app] Query: SELECT nope',
+      '[script:app] []',
+      "[script:app] Unknown column 'nope' in 'field list'",
+      '[script:app] done',
+    ])
+  })
+
   it('rolls back the transactions of an oxmysql that stops, which keep no other waiting', async () => {
     const proc = await server()
     proc.manager.getResource('oxmysql')!.start()

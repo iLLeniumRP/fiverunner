@@ -847,6 +847,56 @@ setTimeout(() => insert(2).then(() => setTimeout(() => insert(4), 1000)), 1200)`
     expect(lines).toEqual(['2 0  1550', '4 255 1205 52600'])
   })
 
+  it("gives the lengths of columns, and MariaDB's extended metadata to the clients that ask for it", async () => {
+    const lines = await talk(
+      `const greet = async (capabilities, extended) => {
+  const socket = net.connect(3306, '127.0.0.1')
+  const [greeting] = await answer(socket)
+  const response = Buffer.alloc(40)
+  response.writeUInt32LE(capabilities, 0)
+  response.writeUInt32LE(extended, 28)
+  await ask(socket, packet(1, response))
+  return [socket, greeting]
+}
+// What a column definition says: the format of its extended metadata, if it has it, and its length.
+const definition = (bytes, extended) => {
+  let at = 0
+  for (let i = 0; i < 6; i++) at += 1 + bytes[at]
+  let format = 'none'
+  if (extended) {
+    const end = at + 1 + bytes[at]
+    for (at++; at < end; at += 2 + bytes[at + 1]) {
+      if (bytes[at] === 1) format = bytes.toString('utf8', at + 2, at + 2 + bytes[at + 1])
+    }
+  }
+  return \`\${format} \${bytes.readUInt32LE(at + 3)}\`
+}
+// mariadb's driver sends no CLIENT_MYSQL and asks for extended metadata; mysql2 sends CLIENT_MYSQL and its filler.
+const [mariadb, greeting] = await greet(0x200, 8)
+const [mysql2] = await greet(0x201, 8)
+const capabilities = greeting.indexOf(0, 1) + 14
+console.log(greeting.readUInt16LE(capabilities) & 1, greeting.readUInt32LE(capabilities + 14))
+await ask(mariadb, packet(0, [3], 'CREATE TABLE t (data JSON, flag TINYINT(1), name VARCHAR(20))'))
+for (const [socket, extended] of [[mariadb, true], [mysql2, false]]) {
+  const replies = collect(socket, 7)
+  socket.write(packet(0, [3], "SELECT data, flag, name, JSON_OBJECT('a', 1) AS object FROM t"))
+  console.log((await replies).slice(1, 5).map((bytes) => definition(bytes, extended)).join(', '))
+  const prepared = collect(socket, 3)
+  socket.write(packet(0, [0x16], 'SELECT ? AS v'))
+  // The definition of the parameter, with an empty extended metadata for mariadb's.
+  console.log((await prepared)[1].length)
+}`,
+      'mysql://root@localhost/app',
+    )
+    expect(lines).toEqual([
+      '0 8',
+      'json 4294967295, none 1, none 60, json 4294967295',
+      '25',
+      'none 4294967295, none 1, none 60, none 4294967295',
+      '24',
+    ])
+  })
+
   it('is the one that the connection string names', async () => {
     const lines = await talk(
       `const [greeting] = await answer(net.connect({ port: 3307, host: 'db.example' }))

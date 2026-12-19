@@ -39,6 +39,9 @@ msgpack.setoption('empty_table_as_array', true)
 json.version = json._VERSION
 json.setoption('empty_table_as_array', true)
 json.setoption('with_hole', true)
+-- lua-rapidjson writes integers in 32 bits by default where pointers have 32 bits, as they do in
+-- WebAssembly, and FiveM's 64-bit builds write them whole.
+json.setoption('bit32', false)
 
 --[[ Handlers ]]
 
