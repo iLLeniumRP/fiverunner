@@ -423,7 +423,8 @@ function fiverunner.collect()
     end
 end
 
--- Resumes the threads collected as due, then queues the threads they created.
+-- Resumes the threads collected as due, then queues the threads they created,
+-- and gives the deadline of the first thread to wake next, if one waits.
 function fiverunner.resume()
     local batch = due
     due = {}
@@ -431,6 +432,12 @@ function fiverunner.resume()
         run(batch[i])
     end
     flush()
+    local next
+    for i = 1, #queue do
+        local deadline = queue[i].deadline
+        if next == nil or deadline < next then next = deadline end
+    end
+    return next
 end
 
 -- Runs a script file of the resource in a new thread, as FiveM does: it may

@@ -2,3 +2,4 @@ package-lock.json
 native/vendor/
 src/dev/public/game/
 src/core/natives/catalog/
+src/core/scripting/quickjs/emscripten-module.mjs

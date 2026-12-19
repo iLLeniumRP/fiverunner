@@ -3,7 +3,7 @@
  * on the clock of the host, which it tells the UI the events of, and starts
  * anew, with the players it had, as the UI asks.
  */
-import quickjsUrl from '@jitl/quickjs-wasmfile-release-sync/wasm?url'
+import quickjsUrl from '../core/scripting/quickjs/emscripten-module.wasm?url'
 import sqliteUrl from '@sqlite.org/sqlite-wasm/sqlite3.wasm?url'
 
 import type { HttpClient, MemoryFileSystem } from '../core/engine/index.ts'

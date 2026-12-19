@@ -316,6 +316,8 @@ export class LuaState {
   readonly #warningDecoder = new TextDecoder()
   #warning = ''
   #entries = 0
+  /** How many calls the host made into the state, nested ones included. */
+  #calls = 0
   #sliceStart = 0
   /** When the watchdog last raised its error in this slice, if it did. */
   #interruptedAt: number | undefined
@@ -340,6 +342,11 @@ export class LuaState {
 
   get closed(): boolean {
     return this.#closed
+  }
+
+  /** How many calls the host made into the state so far, nested ones included: what it ran may have changed since a count. */
+  get calls(): number {
+    return this.#calls
   }
 
   /** Bytes allocated by this state. */
@@ -908,6 +915,7 @@ export class LuaState {
     const top = ex.fr_gettop(L)
     if (this.#entries === 0) this.#startSlice()
     this.#entries++
+    this.#calls++
     nestedCalls++
     try {
       return body(L)

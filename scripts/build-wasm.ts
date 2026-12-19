@@ -1,6 +1,8 @@
 /**
  * Compiles CfxLua, FiveM's Lua 5.4 runtime, together with its msgpack and json
- * libraries and the FiveRunner bridge (native/fiverunner.cpp) to WebAssembly.
+ * libraries and the FiveRunner bridge (native/fiverunner.cpp) to WebAssembly,
+ * and QuickJS, with quickjs-emscripten's interface and the bytecode of scripts
+ * (native/quickjs.c), to WebAssembly and its Emscripten module.
  *
  *   node scripts/build-wasm.ts
  *
@@ -31,6 +33,9 @@ const root = resolve(import.meta.dirname, '..')
 const vendor = 'native/vendor'
 const build = 'native/build'
 const output = 'src/core/lua/cfxlua.wasm'
+/** quickjs-emscripten, whose version is that of the quickjs-emscripten-core that FiveRunner runs it with. */
+const quickjsEmscripten = `${vendor}/quickjs-emscripten`
+const quickjsOutput = 'src/core/scripting/quickjs'
 
 /**
  * FiveM's defines for its Lua 5.4 runtime (vendor/lua.lua in citizenfx/fivem),
@@ -112,15 +117,115 @@ function objectFile(source: string): string {
   return `${build}/obj/${source.replaceAll('/', '_')}.o`
 }
 
-function emscripten(): { command: string; prefix: string[]; sdk: string } {
+/** em++, or emcc for C, as Python runs them. */
+function emscripten(compiler: 'em++' | 'emcc' = 'em++'): {
+  command: string
+  prefix: string[]
+  sdk: string
+} {
   const sdk = process.env.EMSDK
   if (!sdk) {
     throw new Error('EMSDK is not set. Install the Emscripten SDK and run emsdk_env first.')
   }
-  const script = join(sdk, 'upstream', 'emscripten', 'em++.py')
-  if (!existsSync(script)) throw new Error(`em++ not found at ${script}`)
+  const script = join(sdk, 'upstream', 'emscripten', `${compiler}.py`)
+  if (!existsSync(script)) throw new Error(`${compiler} not found at ${script}`)
   const python = process.env.EMSDK_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3')
   return { command: python, prefix: [script], sdk }
+}
+
+/**
+ * QuickJS with quickjs-emscripten's interface, as its release variant of
+ * separate .wasm files builds them, but optimized for speed, for Node and
+ * browsers in one ES module, and with native/quickjs.c, which adds the
+ * bytecode of scripts to the interface.
+ */
+async function buildQuickJS(): Promise<void> {
+  const em = emscripten('emcc')
+  const quickjs = `${quickjsEmscripten}/vendor/quickjs`
+  const version = readFileSync(join(root, quickjs, 'VERSION'), 'utf8').trim()
+  const common = [
+    '-O3',
+    '-flto',
+    `-ffile-prefix-map=${root}=.`,
+    `-ffile-prefix-map=${em.sdk}=/emsdk`,
+  ]
+  const sources = [
+    ...['quickjs', 'dtoa', 'libregexp', 'libunicode', 'cutils', 'quickjs-libc'].map((name) => ({
+      file: `${quickjs}/${name}.c`,
+      // Emscripten no longer defines EMSCRIPTEN, which QuickJS configures itself by.
+      flags: [
+        '-w',
+        '-DEMSCRIPTEN',
+        '-D_GNU_SOURCE',
+        `-DCONFIG_VERSION="${version}"`,
+        '-DCONFIG_STACK_CHECK',
+      ],
+    })),
+    { file: 'native/quickjs.c', flags: ['-w', `-I${quickjsEmscripten}/c`] },
+  ]
+  mkdirSync(join(root, build, 'quickjs'), { recursive: true })
+  const objectOf = (file: string) => `${build}/quickjs/${file.replaceAll('/', '_')}.o`
+  await Promise.all(
+    sources.map(async ({ file, flags }) => {
+      await run(em.command, [...em.prefix, ...common, ...flags, '-c', file, '-o', objectOf(file)])
+      console.log(`compiled ${file}`)
+    }),
+  )
+  // The functions of quickjs-emscripten's interface, as its generate.ts finds them, and ours.
+  const declaration = /^[\w()* ]+[\s*]+(QTS_\w+)\(.*?\) ?{$/gm
+  const functions = [`${quickjsEmscripten}/c/interface.c`, 'native/quickjs.c'].flatMap((file) =>
+    Array.from(
+      readFileSync(join(root, file), 'utf8').matchAll(declaration),
+      ([, name]) => `_${name}`,
+    ),
+  )
+  const exported = join(root, build, 'quickjs', 'symbols.json')
+  writeFileSync(exported, JSON.stringify([...functions, '_malloc', '_free']))
+  mkdirSync(join(root, quickjsOutput), { recursive: true })
+  const templates = `${quickjsEmscripten}/templates`
+  await run(em.command, [
+    ...em.prefix,
+    ...common,
+    '-sMODULARIZE=1',
+    '-sIMPORTED_MEMORY=1',
+    '-sEXPORT_NAME=QuickJSRaw',
+    '-sINVOKE_RUN=0',
+    '-sALLOW_MEMORY_GROWTH=1',
+    '-sALLOW_TABLE_GROWTH=1',
+    '-sSTACK_SIZE=5MB',
+    '-sSUPPORT_ERRNO=0',
+    '-sIGNORE_MISSING_MAIN=0',
+    '--no-entry',
+    '-sAUTO_JS_LIBRARIES=0',
+    '-lccall.js',
+    '-sAUTO_NATIVE_LIBRARIES=0',
+    '-sAUTO_ARCHIVE_INDEXES=0',
+    '-sDEFAULT_TO_CXX=0',
+    '-sALLOW_UNIMPLEMENTED_SYSCALLS=0',
+    // FiveRunner runs on Node 22 and later.
+    '-sMIN_NODE_VERSION=220000',
+    '-sNODEJS_CATCH_EXIT=0',
+    `-sEXPORTED_RUNTIME_METHODS=@${quickjsEmscripten}/exportedRuntimeMethods.json`,
+    '-sFILESYSTEM=0',
+    '--pre-js',
+    `${templates}/pre-extension.js`,
+    '--pre-js',
+    `${templates}/pre-wasmMemory.js`,
+    '-sENVIRONMENT=node,web,worker',
+    '-sEXPORT_ES6=1',
+    `-sEXPORTED_FUNCTIONS=@${exported}`,
+    ...sources.map(({ file }) => objectOf(file)),
+    '-o',
+    `${quickjsOutput}/emscripten-module.mjs`,
+  ])
+  for (const file of ['emscripten-module.mjs', 'emscripten-module.wasm']) {
+    chmodSync(join(root, quickjsOutput, file), 0o644)
+  }
+  const wasm = readFileSync(join(root, quickjsOutput, 'emscripten-module.wasm'))
+  const sha256 = createHash('sha256').update(wasm).digest('hex')
+  console.log(
+    `${quickjsOutput}/emscripten-module.wasm: ${(wasm.length / 1024).toFixed(0)} KiB, sha256 ${sha256}`,
+  )
 }
 
 /** msgpack-c configures two headers with CMake; only the byte order is substituted. */
@@ -196,6 +301,8 @@ async function main(): Promise<void> {
   const wasm = readFileSync(join(root, output))
   const sha256 = createHash('sha256').update(wasm).digest('hex')
   console.log(`${output}: ${(wasm.length / 1024).toFixed(0)} KiB, sha256 ${sha256}`)
+
+  await buildQuickJS()
 }
 
 await main()

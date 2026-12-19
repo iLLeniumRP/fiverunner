@@ -115,7 +115,7 @@ jobs:
       - run: npm run test:e2e
 
   wasm:
-    name: Reproduce cfxlua.wasm
+    name: Reproduce cfxlua.wasm and QuickJS
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -134,5 +134,5 @@ jobs:
           "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
           echo "EMSDK=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
       - run: npm run build:wasm
-      - name: Check that the committed module matches the build
-        run: git diff --exit-code -- src/core/lua/cfxlua.wasm
+      - name: Check that the committed modules match the build
+        run: git diff --exit-code -- src/core/lua/cfxlua.wasm src/core/scripting/quickjs

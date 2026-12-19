@@ -38,10 +38,7 @@ export default defineConfig({
           type: 'asset',
           fileName: 'quickjs.wasm',
           source: readFileSync(
-            new URL(
-              'node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm',
-              import.meta.url,
-            ),
+            new URL('src/core/scripting/quickjs/emscripten-module.wasm', import.meta.url),
           ),
         })
         this.emitFile({

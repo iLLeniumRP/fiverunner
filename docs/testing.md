@@ -46,7 +46,7 @@ end)
 
 A test file runs as a server script of a resource of its own, `fiverunner`, which starts after the resources of the project. It reaches them as any resource would: with exports, events, state bags, commands and natives.
 
-**Each test runs in a server of its own**, which starts the project anew: what a test does, the next test does not see. A first server loads the file to collect its tests, then each test that runs gets a server, so the code of the file outside tests runs each time.
+**Each test runs in a server of its own**, which starts the project anew: what a test does, the next test does not see. A first server loads the file to collect its tests and runs the first test that runs, right after the file loaded, as a server of its own would; each other test that runs gets a server, so the code of the file outside tests runs each time.
 
 - `describe(name, fn)` groups tests, and may hold other describes.
 - `it(name, fn, timeout)` adds a test, which `test` adds too. A test fails if it does not end within its timeout: 5000 milliseconds, unless it gives its own.

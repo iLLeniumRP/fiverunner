@@ -1,10 +1,16 @@
-import quickjsVariant from '@jitl/quickjs-wasmfile-release-sync'
+import { QuickJSFFI } from '@jitl/quickjs-wasmfile-release-sync/ffi'
 import {
   newQuickJSWASMModuleFromVariant,
   newVariant,
+  type BorrowedHeapCharPointer,
+  type JSContextPointer,
+  type JSValueConstPointer,
+  type JSValuePointer,
   type QuickJSContext,
+  type QuickJSEmscriptenModule,
   type QuickJSHandle,
   type QuickJSRuntime,
+  type QuickJSSyncVariant,
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 
@@ -18,6 +24,7 @@ import { normalizePath } from '../engine/glob.ts'
 import type { DirectValue } from '../natives/direct.ts'
 import citizenSource from './js/citizen.js?raw'
 import nodeSource from './js/node.js?raw'
+import quickjsModule from './quickjs/emscripten-module.mjs'
 import {
   unimplementedDiagnosis,
   type ResourceRuntime,
@@ -35,10 +42,66 @@ const MEMORY_LIMIT = 1024 * 1024 * 1024
 
 const decoder = new TextDecoder()
 
-/** Loads QuickJS, which runs the scripts of JavaScript, from its compiled module. */
-export function loadJavaScript(wasm: WebAssembly.Module): Promise<QuickJSWASMModule> {
-  return newQuickJSWASMModuleFromVariant(newVariant(quickjsVariant, { wasmModule: wasm }))
+/** quickjs-emscripten's interface, with the scripts of bytecode of native/quickjs.c. */
+class ScriptFFI extends QuickJSFFI {
+  readonly QTS_CompileScript: (
+    ctx: JSContextPointer,
+    code: BorrowedHeapCharPointer,
+    length: number,
+    filename: string,
+  ) => JSValuePointer
+  readonly QTS_EvalScript: (ctx: JSContextPointer, bytecode: JSValueConstPointer) => JSValuePointer
+
+  constructor(module: QuickJSEmscriptenModule) {
+    super(module)
+    this.QTS_CompileScript = module.cwrap('QTS_CompileScript', 'number', [
+      'number',
+      'number',
+      'number',
+      'string',
+    ])
+    this.QTS_EvalScript = module.cwrap('QTS_EvalScript', 'number', ['number', 'number'])
+  }
 }
+
+/** QuickJS as scripts/build-wasm.ts builds it: its module, which loads quickjs.wasm, and its interface. */
+const variant: QuickJSSyncVariant = {
+  type: 'sync',
+  importFFI: () => Promise.resolve(ScriptFFI),
+  importModuleLoader: () => Promise.resolve(quickjsModule),
+}
+
+/** Loads QuickJS, which runs the scripts of JavaScript, from its compiled module, quickjs.wasm. */
+export function loadJavaScript(wasm: WebAssembly.Module): Promise<QuickJSWASMModule> {
+  return newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmModule: wasm }))
+}
+
+/** What evalCode gives: the value of the code, or what it threw. */
+type ScriptResult = ReturnType<QuickJSContext['evalCode']>
+
+/** What quickjs-emscripten keeps private of a context, which runs the scripts of bytecode as it runs code. */
+interface ContextInternals {
+  readonly ctx: { readonly value: JSContextPointer }
+  readonly memory: {
+    newHeapCharPointer(code: string): {
+      consume<T>(fn: (pointer: { value: { ptr: BorrowedHeapCharPointer; strlen: number } }) => T): T
+    }
+    heapValueHandle(pointer: JSValuePointer): QuickJSHandle
+  }
+  success(value: QuickJSHandle): ScriptResult
+  fail(error: QuickJSHandle): ScriptResult
+}
+
+/**
+ * The bytecode of the scripts that runtimes ran, by their names and sources, which each
+ * process compiles once: parsing the bundles of resources takes QuickJS longer than running
+ * them, and every server and client of a run loads the same ones.
+ */
+const scripts = new Map<string, Uint8Array>()
+let scriptBytes = 0
+
+/** The most bytes of bytecode that the cache keeps, the scripts that ran first going first. */
+const SCRIPT_CACHE_LIMIT = 1024 * 1024 * 1024
 
 /** A value that node:sqlite binds, of what msgpack packed in the context: by position, or by name in one object. */
 function bindingOf(object: MsgpackObject): SqlValue | Row {
@@ -103,6 +166,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
   readonly host: ScriptHost
   readonly #runtime: QuickJSRuntime
   readonly #vm: QuickJSContext
+  readonly #ffi: ScriptFFI
   /** The functions that js/citizen.js gives the host. */
   #tick!: QuickJSHandle
   #event!: QuickJSHandle
@@ -124,14 +188,28 @@ export class JavaScriptRuntime implements ResourceRuntime {
    * a module that is still evaluating.
    */
   #depth = 0
+  /** How many times the host entered the context, which may have changed what its next tick does. */
+  #entries = 0
+  /**
+   * When the next tick has something to do, by the clock of js/citizen.js, as the last tick
+   * said, which holds while the host entered the context no more than `#idleEntries` times.
+   */
+  #nextDue = 0
+  #idleEntries = -1
   /** Natives without an implementation that the scripts called, by hash. */
   readonly #unimplemented = new Set<bigint>()
   /** The natives that the scripts loaded, by the ids they call them by. */
   readonly #natives: unknown[] = []
 
-  private constructor(runtime: QuickJSRuntime, vm: QuickJSContext, host: ScriptHost) {
+  private constructor(
+    runtime: QuickJSRuntime,
+    vm: QuickJSContext,
+    ffi: ScriptFFI,
+    host: ScriptHost,
+  ) {
     this.#runtime = runtime
     this.#vm = vm
+    this.#ffi = ffi
     this.host = host
   }
 
@@ -140,7 +218,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
     runtime.setMaxStackSize(STACK_SIZE)
     runtime.setMemoryLimit(MEMORY_LIMIT)
     const vm = runtime.newContext()
-    const script = new JavaScriptRuntime(runtime, vm, host)
+    const script = new JavaScriptRuntime(runtime, vm, module.getFFI() as ScriptFFI, host)
     try {
       script.#init()
       return script
@@ -164,10 +242,11 @@ export class JavaScriptRuntime implements ResourceRuntime {
   runFile(path: string, source: string | Uint8Array): boolean {
     const name = path.startsWith('@') ? path : `@${this.host.resource}/${path}`
     const text = typeof source === 'string' ? source : decoder.decode(source)
+    this.#entries++
     this.#depth++
     let result
     try {
-      result = this.#vm.evalCode(text, name, { type: 'global' })
+      result = this.#evalScript(text, name)
     } finally {
       this.#depth--
     }
@@ -194,15 +273,36 @@ export class JavaScriptRuntime implements ResourceRuntime {
   /** Timers and ticks run as resume() does, by the clock of then, so nothing is taken here. */
   collect(): void {}
 
-  /** Runs the timers and the ticks that are due, then the jobs of promises. */
+  /**
+   * Runs the timers and the ticks that are due, then the jobs of promises. A tick with nothing
+   * due does nothing, so the host skips it: until the time the last tick gave, as long as
+   * nothing entered the context since and no job is pending.
+   */
   resume(): void {
-    const now = this.#vm.newNumber(this.host.clock() / 1000)
+    const clock = this.host.clock() / 1000
+    // A timer is due once now - last >= interval: the margin keeps rounding from skipping it.
+    if (
+      this.#entries === this.#idleEntries &&
+      clock < this.#nextDue - 1e-6 &&
+      !this.#runtime.hasPendingJob()
+    ) {
+      return
+    }
+    const now = this.#vm.newNumber(clock)
+    let next: QuickJSHandle | undefined
     try {
-      this.#call(this.#tick, 'tick', now)
+      next = this.#call(this.#tick, 'tick', now)
     } finally {
       now.dispose()
     }
-    this.#runJobs()
+    const jobs = this.#runJobs()
+    this.#nextDue = 0
+    if (next !== undefined) {
+      // Jobs that ran may have set timers, which the next tick then counts.
+      if (jobs === 0 && this.#vm.typeof(next) === 'number') this.#nextDue = this.#vm.getNumber(next)
+      next.dispose()
+    }
+    this.#idleEntries = this.#entries
   }
 
   /** Gives the listeners of an event its msgpack payload, with its source. */
@@ -533,6 +633,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
   #callSqlFunction(callback: QuickJSHandle, args: SqlValue[]): SqlValue {
     const vm = this.#vm
     const input = vm.newArrayBuffer(bufferOf(pack(args.map(packedOf))))
+    this.#entries++
     try {
       const result = vm.unwrapResult(vm.callFunction(callback, vm.undefined, input))
       try {
@@ -551,7 +652,58 @@ export class JavaScriptRuntime implements ResourceRuntime {
 
   /** Runs one of FiveRunner's own scripts, which do not fail. */
   #run(source: string, name: string): void {
-    this.#vm.unwrapResult(this.#vm.evalCode(source, name, { type: 'global' })).dispose()
+    this.#vm.unwrapResult(this.#evalScript(source, name)).dispose()
+  }
+
+  /**
+   * Runs a script in the global scope of the context, as evalCode does with its type global,
+   * from its bytecode, which it compiles the first time the process runs the script.
+   */
+  #evalScript(source: string, name: string): ScriptResult {
+    const vm = this.#vm
+    const { ctx, memory } = vm as unknown as ContextInternals
+    const key = `${name}\0${source}`
+    let bytecode = scripts.get(key)
+    if (bytecode === undefined) {
+      const compiled = this.#resultOf(
+        memory
+          .newHeapCharPointer(source)
+          .consume(({ value }) =>
+            this.#ffi.QTS_CompileScript(ctx.value, value.ptr, value.strlen, name),
+          ),
+      )
+      if (compiled.error !== undefined) return compiled
+      bytecode = this.#bytes(compiled.value)
+      compiled.value.dispose()
+      scripts.set(key, bytecode)
+      scriptBytes += bytecode.length
+      for (const [old, bytes] of scripts) {
+        if (scriptBytes <= SCRIPT_CACHE_LIMIT) break
+        scripts.delete(old)
+        scriptBytes -= bytes.length
+      }
+    }
+    const buffer = vm.newArrayBuffer(bytecode.buffer as ArrayBuffer)
+    try {
+      return this.#resultOf(
+        this.#ffi.QTS_EvalScript(ctx.value, buffer.value as JSValueConstPointer),
+      )
+    } finally {
+      buffer.dispose()
+    }
+  }
+
+  /** The value or the exception that a call of the interface gave, as evalCode gives them. */
+  #resultOf(pointer: JSValuePointer): ScriptResult {
+    const internals = this.#vm as unknown as ContextInternals
+    const { ctx, memory } = internals
+    const ffi = this.#ffi
+    const error = ffi.QTS_ResolveException(ctx.value, pointer)
+    if (error) {
+      ffi.QTS_FreeValuePointer(ctx.value, pointer)
+      return internals.fail(memory.heapValueHandle(error))
+    }
+    return internals.success(memory.heapValueHandle(pointer))
   }
 
   /** What js/citizen.js needs of a native to load it: its id, the kinds of its arguments, and whether it gives an object. */
@@ -641,6 +793,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
 
   /** Calls a function of js/citizen.js, and reports what it threw. */
   #call(fn: QuickJSHandle, routine: string, ...args: QuickJSHandle[]): QuickJSHandle | undefined {
+    this.#entries++
     this.#depth++
     let result
     try {
@@ -657,9 +810,9 @@ export class JavaScriptRuntime implements ResourceRuntime {
     return undefined
   }
 
-  /** Runs the jobs of the promises that scripts left, as V8 runs its microtasks. */
-  #runJobs(): void {
-    if (this.#depth > 0) return
+  /** Runs the jobs of the promises that scripts left, as V8 runs its microtasks, and gives how many ran, if it knows. */
+  #runJobs(): number | undefined {
+    if (this.#depth > 0) return 0
     this.#depth++
     let result
     try {
@@ -670,7 +823,9 @@ export class JavaScriptRuntime implements ResourceRuntime {
     if (result.error !== undefined) {
       this.#report(`Error running a job of resource ${this.host.resource}`, result.error)
       result.error.dispose()
+      return undefined
     }
+    return result.value
   }
 
   #report(where: string, error: QuickJSHandle): void {

@@ -181,6 +181,22 @@ describe('timeouts', () => {
     expect(res.take()).toBe('fired\n')
   })
 
+  it('run on time when set between ticks that had nothing to run', async () => {
+    const res = await createResource()
+    res.run(`SetTimeout(100, function() print('first') end)`)
+    res.tickAt(10)
+    res.tickAt(20)
+    res.run(`SetTimeout(15, function() print('later') end)`)
+    res.tickAt(34)
+    expect(res.take()).toBe('')
+    res.tickAt(35)
+    expect(res.take()).toBe('later\n')
+    res.tickAt(99)
+    expect(res.take()).toBe('')
+    res.tickAt(100)
+    expect(res.take()).toBe('first\n')
+  })
+
   it('can only be cleared during the call that created them, as in FiveM', async () => {
     const res = await createResource()
     res.run(`local early = SetTimeout(10, function() print('early') end)

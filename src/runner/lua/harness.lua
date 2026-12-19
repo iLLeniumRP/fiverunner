@@ -785,13 +785,18 @@ else
 end
 loading = false
 
-if target.test == nil then
+-- The server that collects the tests runs the first that runs, which the
+-- runner picks, as a server of its own would: right after the file loaded.
+local index = target.test
+if index == nil then
     local collected = {}
-    for index, entry in ipairs(tests) do
-        collected[index] = { names = namesOf(entry), mode = modeOf(entry), timeout = entry.timeout }
+    for i, entry in ipairs(tests) do
+        collected[i] = { names = namesOf(entry), mode = modeOf(entry), timeout = entry.timeout }
     end
-    ask('report', { tests = collected, failure = loadFailure })
-else
+    index = ask('collected', { tests = collected, failure = loadFailure })
+end
+if index ~= nil then
+    target.test = index
     local entry = tests[target.test]
     if loadFailure ~= nil or entry == nil then
         local failure = loadFailure or { message = 'the test file has fewer tests than it had', frames = {} }

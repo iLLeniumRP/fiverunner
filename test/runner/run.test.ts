@@ -313,27 +313,40 @@ end)`)
   })
 
   it('fails tests of files whose tests change from one load to the next', async () => {
+    // The first test runs in the server that collected the tests, on that load.
     const changed = await run(`local target = FiverunnerCall('target', msgpack.pack({}))
+it('a', function() end)
 it(target.test == nil and 'first' or 'other', function() end)`)
     const fewer = await run(`local target = FiverunnerCall('target', msgpack.pack({}))
 it('a', function() end)
 if target.test == nil then it('b', function() end) end`)
     const broken = await run(`local target = FiverunnerCall('target', msgpack.pack({}))
 it('a', function() end)
-if target.test ~= nil then error('only as it runs') end`)
-    const unnested = await run(`if FiverunnerCall('target').test == nil then
+it('b', function() end)
+if target.test == 2 then error('only as it runs') end`)
+    const unnested = await run(`it('first', function() end)
+if FiverunnerCall('target').test == nil then
     describe('a', function() it('b', function() end) end)
 else
     it('a', function() end)
 end`)
     expect([outcomes(changed), outcomes(fewer), outcomes(broken), outcomes(unnested)]).toEqual([
-      [['first', 'failed', 'the test file has other tests than it had as it first loaded @']],
+      [
+        ['a', 'passed'],
+        ['first', 'failed', 'the test file has other tests than it had as it first loaded @'],
+      ],
       [
         ['a', 'passed'],
         ['b', 'failed', 'the test file has fewer tests than it had @'],
       ],
-      [['a', 'failed', '@fiverunner/tests/x.test.lua:3: only as it runs @3']],
-      [['a > b', 'failed', 'the test file has other tests than it had as it first loaded @']],
+      [
+        ['a', 'passed'],
+        ['b', 'failed', '@fiverunner/tests/x.test.lua:4: only as it runs @4'],
+      ],
+      [
+        ['first', 'passed'],
+        ['a > b', 'failed', 'the test file has other tests than it had as it first loaded @'],
+      ],
     ])
   })
 
@@ -435,6 +448,42 @@ end`,
     expect(outcomes(result)).toEqual([
       ['deposits', 'passed'],
       ['deposits', 'passed'],
+    ])
+  })
+
+  it('runs each test on a server that just started: no rows, players, entities or state bags of the tests before', async () => {
+    const files = {
+      ...resource('bank', ''),
+      'resources/bank/bank.sql':
+        'CREATE TABLE deposits (id INT AUTO_INCREMENT PRIMARY KEY, amount INT);\nINSERT INTO deposits (amount) VALUES (50);',
+    }
+    // The first test runs on the server that collected the tests, the others on servers of their own.
+    const result = await run(
+      `for _ = 1, 3 do
+    it('leaves things behind', function()
+        expect(exports.oxmysql:scalar_async('SELECT COUNT(*) FROM deposits')).toBe(1)
+        expect(#GetPlayers()).toBe(0)
+        expect(#GetAllVehicles()).toBe(0)
+        expect(GlobalState.left).toBe(nil)
+        exports.oxmysql:insert_async('INSERT INTO deposits (amount) VALUES (?)', { 100 })
+        local ann = fiverunner.connect({ name = 'Ann' })
+        Player(ann.id).state:set('left', true, true)
+        local car = CreateVehicle(\`adder\`, 1.0, 2.0, 3.0, 0.0, true, true)
+        fiverunner.waitFor(function() return DoesEntityExist(car) end)
+        Entity(car).state:set('left', true, true)
+        GlobalState.left = true
+        expect(#GetPlayers()).toBe(1)
+        expect(#GetAllVehicles()).toBe(1)
+    end)
+end`,
+      files,
+      ['ensure oxmysql'],
+      { sqlite: await sqlite() },
+    )
+    expect(outcomes(result)).toEqual([
+      ['leaves things behind', 'passed'],
+      ['leaves things behind', 'passed'],
+      ['leaves things behind', 'passed'],
     ])
   })
 
@@ -636,11 +685,12 @@ end)`,
     print(select(2, pcall(FiverunnerCall, ...)))
 end
 if FiverunnerCall('target').test == nil then
-    refuse('report', msgpack.pack({ tests = { { names = {}, mode = 'x' } } }))
-    refuse('report', msgpack.pack({ tests = { { names = {}, mode = 'run', timeout = 'x' } } }))
-    refuse('report', msgpack.pack({ tests = { { 'x' } } }))
-    refuse('report', msgpack.pack({ tests = {}, failure = 1 }))
-    refuse('report', msgpack.pack({}))
+    refuse('collected', msgpack.pack({ tests = { { names = {}, mode = 'x' } } }))
+    refuse('collected', msgpack.pack({ tests = { { names = {}, mode = 'run', timeout = 'x' } } }))
+    refuse('collected', msgpack.pack({ tests = { { 'x' } } }))
+    refuse('collected', msgpack.pack({ tests = {}, failure = 1 }))
+    refuse('collected', msgpack.pack({}))
+    refuse('report', msgpack.pack({ failures = {} }))
 end
 it('forges', function()
     print(FiverunnerCall('target').file)
@@ -662,16 +712,20 @@ it('forges', function()
 end)`)
     const refused = (output: readonly OutputLine[]) =>
       printed(output).map((line) => line.replace(/^.*: /, ''))
+    const loading = [
+      'Unknown mode x',
+      'Timeouts are numbers',
+      'Expected a table',
+      'Expected a table',
+      'Expected a table',
+      'No test runs',
+    ]
+    // The test runs in the server that loaded the file to collect it, as its output shows.
     expect([outcomes(result), refused(result.output), refused(result.tests[0]!.output)]).toEqual([
       [['forges', 'passed']],
+      loading,
       [
-        'Unknown mode x',
-        'Timeouts are numbers',
-        'Expected a table',
-        'Expected a table',
-        'Expected a table',
-      ],
-      [
+        ...loading,
         'tests/x.test.lua',
         'Unknown method nope',
         'Expected a table',

@@ -151,19 +151,22 @@ interface Ran {
 
 /**
  * Runs the tests of a file, each in a server of its own that starts the
- * project anew: first a server that loads the file to collect its tests,
- * then one for each test that is not skipped, in the order they came.
- * Tests that the file marks with only run alone. Each test fails if it
- * does not end within its timeout, by the clock of its server, which moves
- * only as the runner moves it, as fast as it can.
+ * project anew, in the order they came: the server that loads the file to
+ * collect its tests runs the first test that is not skipped, right after the
+ * file loaded, as a server of its own would, and each other test that is
+ * not skipped gets a new server. Tests that the file marks with only run
+ * alone. Each test fails if it does not end within its timeout, by the
+ * clock of its server, which moves only as the runner moves it, as fast as
+ * it can.
  */
 export async function runFile(file: TestFile, options: RunOptions): Promise<FileResult> {
   if (!file.path.endsWith('.test.lua')) {
     throw new Error(`The paths of test files end in .test.lua, as ${file.path} does not`)
   }
-  const world = await World.create(options, file, undefined, loadedOf)
-  const loaded = await world.run(DEFAULT_TIMEOUT)
-  const output = world.output.lines
+  const world = await World.create(options, file, undefined)
+  await world.run(DEFAULT_TIMEOUT, () => world.loaded !== undefined)
+  const { loaded } = world
+  const output = world.loadOutput ?? world.output.lines
   if (loaded === undefined) {
     const message = `the test file did not load within ${DEFAULT_TIMEOUT} ms`
     return { path: file.path, tests: [], failure: world.crash ?? failure(message), output }
@@ -171,29 +174,31 @@ export async function runFile(file: TestFile, options: RunOptions): Promise<File
   if (loaded.failure !== undefined) {
     return { path: file.path, tests: [], failure: loaded.failure, output }
   }
-  const only = loaded.tests.some((test) => test.mode === 'only')
   const results: TestResult[] = []
   for (const [index, test] of loaded.tests.entries()) {
-    const skipped = test.mode === 'skip' || (only && test.mode !== 'only')
-    const result = skipped
+    const result = !runs(loaded, test)
       ? { names: test.names, status: 'skipped' as const, failures: [], duration: 0, output: [] }
-      : await runTest(options, file, index + 1, test)
+      : await runTest(
+          index + 1 === world.test ? world : await World.create(options, file, index + 1),
+          test,
+        )
     options.onResult?.(result)
     results.push(result)
   }
   return { path: file.path, tests: results, output }
 }
 
-/** Runs the test that is `index`th in the file, from 1, in a server of its own. */
-async function runTest(
-  options: RunOptions,
-  file: TestFile,
-  index: number,
-  test: Collected,
-): Promise<TestResult> {
-  const world = await World.create(options, file, index, ranOf)
+/** Whether `test` of the file that `loaded` collected runs: it is not skipped, and, if tests are marked with only, it is. */
+function runs(loaded: Loaded, test: Collected): boolean {
+  const only = loaded.tests.some(({ mode }) => mode === 'only')
+  return test.mode !== 'skip' && (!only || test.mode === 'only')
+}
+
+/** Runs `test` in `world`, the server that runs it. */
+async function runTest(world: World, test: Collected): Promise<TestResult> {
   const timeout = test.timeout ?? DEFAULT_TIMEOUT
-  const ran = await world.run(timeout)
+  await world.run(timeout, () => world.ran !== undefined)
+  const { ran } = world
   let failures: readonly Failure[]
   if (ran === undefined) {
     failures = [world.crash ?? failure(`the test did not end within ${timeout} ms`)]
@@ -239,16 +244,23 @@ interface Received {
 /**
  * A server that started the project, and the resource that runs the
  * tests of a file, with what its processes printed, and what its harness
- * reported, as `parse` reads it.
+ * reported: the tests of the file, if it collects them, and how the test
+ * it ran went.
  */
-class World<T> {
+class World {
   readonly engine: Engine
   readonly output: Output
   readonly #options: RunOptions
-  /** The file that the harness loads, and the test it runs, if it runs one. */
-  readonly #target: PackedValue
-  readonly #parse: (report: unknown) => T
-  #report: T | undefined
+  /** The file that the harness loads, and the test it runs, if it was given one. */
+  readonly #target: { readonly file: string; readonly test?: number }
+  /** The tests of the file, once the harness collected them, if it collects them. */
+  loaded: Loaded | undefined
+  /** What the processes printed until the harness collected the tests. */
+  loadOutput: readonly OutputLine[] | undefined
+  /** The test that the harness runs, from 1, once it knows. */
+  test: number | undefined
+  /** How the test went, once the harness reported it. */
+  ran: Ran | undefined
   /** What the server waits for outside its frames, such as the responses to HTTP requests. */
   readonly #pending: Promise<unknown>[]
   /** What tests asked the runner to do between frames, in the order they asked. */
@@ -266,31 +278,30 @@ class World<T> {
     output: Output,
     pending: Promise<unknown>[],
     options: RunOptions,
-    target: PackedValue,
-    parse: (report: unknown) => T,
+    file: string,
+    test: number | undefined,
   ) {
     this.engine = engine
     this.output = output
     this.#pending = pending
     this.#options = options
-    this.#target = target
-    this.#parse = parse
+    this.#target = test === undefined ? { file } : { file, test }
+    this.test = test
   }
 
   /**
    * Starts a server for the tests of `file`: the project, then the
-   * resource that runs the tests, which collects them, or runs the
-   * `test`th of them.
+   * resource that runs the tests, which runs the `test`th of them, or
+   * collects them and runs the first that runs.
    */
-  static async create<T>(
+  static async create(
     options: RunOptions,
     file: TestFile,
     test: number | undefined,
-    parse: (report: unknown) => T,
-  ): Promise<World<T>> {
+  ): Promise<World> {
     const output = new Output(options.onLine)
     const pending: Promise<unknown>[] = []
-    let world: World<T> | undefined
+    let world: World | undefined
     const call = defineNative(
       { name: 'FIVERUNNER_CALL', result: 'object', params: ['char* method', 'bytes args'] },
       (ctx: NativeContext, method, args) => {
@@ -342,8 +353,7 @@ class World<T> {
             }),
       },
     })
-    const target = test === undefined ? { file: file.path } : { file: file.path, test }
-    world = new World(engine, output, pending, options, target, parse)
+    world = new World(engine, output, pending, options, file.path, test)
     world.#survive(() => {
       const { server } = engine
       server.scanResources()
@@ -374,20 +384,18 @@ class World<T> {
 
   /**
    * Moves the clock of the server, frame by frame, until the harness
-   * reports, the server crashes or the clock reaches `timeout`, and returns
-   * what the harness reported, if it did. Before each frame, it does what
-   * tests asked, then waits for what the server waits for, which so takes
-   * no time by its clock.
+   * reported what `done` waits for, the server crashes or the clock reaches
+   * `timeout`. Before each frame, it does what tests asked, then waits for
+   * what the server waits for, which so takes no time by its clock.
    */
-  async run(timeout: number): Promise<T | undefined> {
+  async run(timeout: number, done: () => boolean): Promise<void> {
     const { clock } = this.engine
-    while (this.#report === undefined && this.crash === undefined && clock.now < timeout) {
+    while (!done() && this.crash === undefined && clock.now < timeout) {
       for (const action of this.#actions.splice(0)) await action()
       // What settles meanwhile, such as the answers of NUI callbacks, settles before the next frame.
       await Promise.allSettled(this.#pending.splice(0))
       this.#survive(() => this.engine.advance(Math.min(SERVER_FRAME_TIME, timeout - clock.now)))
     }
-    return this.#report
   }
 
   /** Answers what the harness asks with `method`, and the arguments it gave, as JavaScript has them and as msgpack. */
@@ -411,8 +419,21 @@ class World<T> {
       }
       case 'target':
         return pack(this.#target)
+      case 'collected': {
+        if (this.loaded !== undefined || this.#target.test !== undefined) {
+          throw new Error('The tests were collected')
+        }
+        const loaded = loadedOf(args)
+        this.loaded = loaded
+        this.loadOutput = this.output.lines
+        const index =
+          loaded.failure === undefined ? loaded.tests.findIndex((t) => runs(loaded, t)) : -1
+        if (index >= 0) this.test = index + 1
+        return pack(this.test ?? null)
+      }
       case 'report':
-        this.#report = this.#parse(args)
+        if (this.test === undefined) throw new Error('No test runs')
+        this.ran = ranOf(args)
         return pack(null)
       case 'connect':
         return pack(this.#connect(args))

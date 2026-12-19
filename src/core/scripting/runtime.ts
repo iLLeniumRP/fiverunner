@@ -257,6 +257,14 @@ export class ScriptRuntime implements ResourceRuntime {
   #deserializer: LuaValue = null
   /** What Citizen.SetEventRoutine set first, which FiveM calls for each event. */
   #eventRoutine: LuaValue | undefined
+  /**
+   * The deadline of the first thread to wake, by the clock of the scheduler, as the last
+   * resume said, which holds while the host made no more than `#idleCalls` calls into the
+   * state; and whether the current tick collected nothing for that reason.
+   */
+  #nextDue = 0
+  #idleCalls = -1
+  #idle = false
   /** Natives without an implementation that the scripts called, by hash. */
   readonly #unimplemented = new Set<bigint>()
 
@@ -337,12 +345,25 @@ export class ScriptRuntime implements ResourceRuntime {
    * FiveM does, so that threads queued during a tick wait for the next one.
    */
   collect(): void {
-    this.state.call(this.#collect!)
+    // No thread is due before the deadline that the last resume gave, unless something ran
+    // in the state since, so collecting would take nothing.
+    const { state } = this
+    this.#idle =
+      state.calls === this.#idleCalls &&
+      this.host.clock() < this.#nextDue &&
+      state.dead === undefined &&
+      !state.closed
+    if (!this.#idle) state.call(this.#collect!)
   }
 
   /** Resumes the threads that collect() took, in the order they were queued. */
   resume(): void {
-    this.state.call(this.#resume!)
+    const { state } = this
+    // Resuming what an idle collect took would only queue what calls since then created.
+    if (this.#idle && state.calls === this.#idleCalls) return
+    const [next] = state.call(this.#resume!)
+    this.#nextDue = next === null || next === undefined ? Infinity : Number(next)
+    this.#idleCalls = state.calls
   }
 
   /** Resumes the threads that are due, when the runtime is the only one to tick. */

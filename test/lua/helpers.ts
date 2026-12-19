@@ -11,10 +11,7 @@ let quickjsModule: Promise<QuickJSWASMModule> | undefined
 export function quickjs(): Promise<QuickJSWASMModule> {
   quickjsModule ??= WebAssembly.compile(
     readFileSync(
-      new URL(
-        '../../node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm',
-        import.meta.url,
-      ),
+      new URL('../../src/core/scripting/quickjs/emscripten-module.wasm', import.meta.url),
     ),
   ).then(loadJavaScript)
   return quickjsModule

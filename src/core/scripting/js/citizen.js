@@ -1081,6 +1081,7 @@
     clearTick: (id) => void tickers.delete(id),
   })
 
+  /** Runs what is due at `now`, and gives when the next tick has something to do. */
   host.tick = (now) => {
     for (const [id, timer] of [...pending]) {
       if (now - timer.last < timer.interval || !pending.has(id)) continue
@@ -1120,6 +1121,13 @@
       }
     }
     global.process?._tickCallback?.()
+    // When the next tick has something to do: now while tickers or frames wait for it, else
+    // when the first timer is due. What enters the context meanwhile may change it.
+    if (frames.length > 0) return now
+    for (const ticker of tickers.values()) if (!ticker.waiting) return now
+    let next = Infinity
+    for (const timer of pending.values()) next = Math.min(next, timer.last + timer.interval)
+    return next
   }
 
   global.global = global

@@ -7,6 +7,7 @@ import { NodeSqlite } from '../../src/core/db/nodesqlite.ts'
 import { loadSqlite } from '../../src/core/db/sqlite.ts'
 import type { DatabaseClient, DatabaseConnection } from '../../src/core/db/client.ts'
 import { sqliteDatabase } from '../../src/core/engine/oxmysql.ts'
+import { pack } from '../../src/core/engine/msgpack.ts'
 import { clientOf, createProcess, runCommand, type TestProcess } from './helpers.ts'
 
 const sqlite = WebAssembly.compile(
@@ -129,6 +130,20 @@ setTimeout(() => clearInterval(every), 120)`,
       '[script:js] interval',
       '[script:js] after 110',
     ])
+  })
+
+  it('run timers that events set between ticks that had nothing to run, on time', async () => {
+    const server = await createProcess()
+    start(
+      server,
+      `on('later', (ms) => setTimeout(() => console.log('later', GetGameTimer()), ms))
+setTimeout(() => console.log('first', GetGameTimer()), 100)`,
+    )
+    server.tickAt(10)
+    server.tickAt(20)
+    server.manager.events.trigger('later', pack([15]))
+    for (const time of [30, 35, 40, 90, 100]) server.tickAt(time)
+    expect(printed(server)).toEqual(['later 35', 'first 100'])
   })
 
   it('report errors as FiveM does, without stopping what comes next', async () => {

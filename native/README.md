@@ -8,7 +8,15 @@ directory compiles that runtime to `src/core/lua/cfxlua.wasm`.
 - `vendor/` holds the sources as git submodules, pinned to the commits FiveM uses.
 - `fiverunner.cpp` is a small C ABI that the TypeScript side (`src/core/lua`) calls.
 
-The compiled module is committed, so working on FiveRunner does not need any of this.
+It also compiles QuickJS, which runs the JavaScript of resources, to
+`src/core/scripting/quickjs/` (`emscripten-module.wasm` and its Emscripten module): the
+interface of `vendor/quickjs-emscripten`, pinned to the version of `quickjs-emscripten-core`
+in `package.json`, built as its release variant but for speed, plus `quickjs.c`, which
+compiles scripts to bytecode and runs bytecode. FiveRunner compiles each script once per
+process and runs its bytecode in every runtime that loads it: parsing the bundles of
+resources takes QuickJS longer than running them.
+
+The compiled modules are committed, so working on FiveRunner does not need any of this.
 
 ## Building
 
