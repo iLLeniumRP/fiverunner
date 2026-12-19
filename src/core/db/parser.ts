@@ -1674,13 +1674,22 @@ export class Parser {
       case 'VARIANCE':
       case 'VAR_POP':
       case 'VAR_SAMP':
-      case 'JSON_ARRAYAGG':
       case 'JSON_OBJECTAGG': {
         const distinct = this.acceptWord('DISTINCT')
         if (!distinct) this.acceptWord('ALL')
         const args = [this.expression()]
         while (this.acceptOp(',')) args.push(this.expression())
         return done({ args, ...(distinct ? { distinct } : {}) })
+      }
+      case 'JSON_ARRAYAGG': {
+        // MariaDB 10.5+: JSON_ARRAYAGG([DISTINCT] expr [ORDER BY ...] [LIMIT ...]).
+        const distinct = this.acceptWord('DISTINCT')
+        if (!distinct) this.acceptWord('ALL')
+        const args = [this.expression()]
+        while (this.acceptOp(',')) args.push(this.expression())
+        const orderBy = this.acceptWord('ORDER', 'BY') ? this.orderList() : undefined
+        if (this.acceptWord('LIMIT')) throw unsupported('JSON_ARRAYAGG ... LIMIT')
+        return done({ args, ...(distinct ? { distinct } : {}), ...(orderBy === undefined ? {} : { orderBy }) })
       }
       case 'GROUP_CONCAT': {
         const distinct = this.acceptWord('DISTINCT')

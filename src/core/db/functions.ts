@@ -171,6 +171,9 @@ function foldCase(text: string): string {
 
 const likeCache = new Map<string, RegExp>()
 
+/** Escapes a character for a `u` regular expression outside a class, where `-` and `/` must not be escaped. */
+const literal = (char: string): string => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 /**
  * Whether a string matches a LIKE pattern: % for any characters, _ for one,
  * and the escape character, \ by default, before either for itself. With
@@ -185,10 +188,10 @@ export function like(value: string, pattern: string, escape: string, ci: boolean
     for (let i = 0; i < chars.length; i++) {
       const char = chars[i]!
       if (char === escape && i + 1 < chars.length) {
-        source += chars[++i]!.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')
+        source += literal(chars[++i]!)
       } else if (char === '%') source += '[\\s\\S]*'
       else if (char === '_') source += '[\\s\\S]'
-      else source += char.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')
+      else source += literal(char)
     }
     regex = new RegExp(`${source}$`, 'u')
     if (likeCache.size > 1000) likeCache.clear()

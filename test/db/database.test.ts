@@ -547,6 +547,28 @@ describe('Queries', () => {
     expect(rows(db, 'SELECT s.total FROM (SELECT SUM(a) AS total FROM big) AS s')).toEqual([['5']])
   })
 
+  it('order JSON_ARRAYAGG by its own ORDER BY, as ox_core reads group grades', async () => {
+    const db = await connection(
+      'CREATE TABLE g (name VARCHAR(20))',
+      'CREATE TABLE gg (`group` VARCHAR(20), grade INT, label VARCHAR(20))',
+      "INSERT INTO g VALUES ('police')",
+      "INSERT INTO gg VALUES ('police', 3, 'Sergeant'), ('police', 1, 'Cadet'), ('police', 2, 'Officer')",
+    )
+    const [[name, grades]] = rows(
+      db,
+      'SELECT g.name, JSON_ARRAYAGG(CONVERT(gg.label USING utf8mb4) ORDER BY gg.grade) AS grades FROM g JOIN gg ON g.name = gg.`group` GROUP BY g.name',
+    ) as [[string, string]]
+    expect([name, JSON.parse(grades)]).toEqual(['police', ['Cadet', 'Officer', 'Sergeant']])
+    expect(JSON.parse(value(db, 'SELECT JSON_ARRAYAGG(grade ORDER BY grade DESC) FROM gg') as string)).toEqual([3, 2, 1])
+  })
+
+  it('match LIKE patterns with characters that regular expressions treat specially', async () => {
+    const db = await connection()
+    expect(
+      rows(db, "SELECT 'illenium-police:front' LIKE 'illenium-%:%', 'a/b' LIKE 'a/%', 'a-b' LIKE 'a!-b' ESCAPE '!', 'a.b' LIKE 'a_b', 'axb' LIKE 'a.b'"),
+    ).toEqual([[1, 1, 1, 1, 0]])
+  })
+
   it('give the rows of SQL_CALC_FOUND_ROWS to FOUND_ROWS()', async () => {
     const db = await connection('CREATE TABLE t (a INT)', 'INSERT INTO t VALUES (1), (2), (3)')
     rows(db, 'SELECT SQL_CALC_FOUND_ROWS a FROM t LIMIT 1')

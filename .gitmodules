@@ -22,3 +22,7 @@
 	path = native/vendor/rapidjson
 	url = https://github.com/Tencent/rapidjson.git
 	shallow = true
+[submodule "native/vendor/quickjs-emscripten"]
+	path = native/vendor/quickjs-emscripten
+	url = https://github.com/justjake/quickjs-emscripten.git
+	shallow = true
