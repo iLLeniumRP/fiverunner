@@ -353,6 +353,46 @@ end)
     ])
   })
 
+  it('keeps the writes of a transaction of startTransaction waiting for those of another', async () => {
+    const proc = await server()
+    proc
+      .add(
+        'app',
+        app(`
+MySQL.ready(function()
+  MySQL.query.await('CREATE TABLE t (a INT)')
+  local start = GetGameTimer()
+  CreateThread(function()
+    Wait(100)
+    print('second', MySQL.startTransaction(function(query)
+      query('INSERT INTO t VALUES (2)')
+      Wait(500)
+    end))
+  end)
+  print('first', MySQL.startTransaction(function(query)
+    query('INSERT INTO t VALUES (1)')
+    -- CREATE TABLE commits the transaction, which lets the other start one of its own.
+    query('CREATE TABLE u (a INT)')
+    Wait(200)
+    query('INSERT INTO t VALUES (3)')
+    print('inserted', GetGameTimer() - start)
+  end))
+  print('rows', MySQL.scalar.await('SELECT COUNT(*) FROM t'))
+  print('done')
+end)
+`),
+      )
+      .start()
+    expect(await proc.run('done')).toEqual([
+      CONNECTED,
+      '[script:app] second\ttrue',
+      '[script:app] inserted\t750',
+      '[script:app] first\ttrue',
+      '[script:app] rows\t3',
+      '[script:app] done',
+    ])
+  })
+
   it('rolls back the transactions of an oxmysql that stops, which keep no other waiting', async () => {
     const proc = await server()
     proc.manager.getResource('oxmysql')!.start()

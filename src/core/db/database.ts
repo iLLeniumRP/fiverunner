@@ -1054,12 +1054,10 @@ export class Connection implements SqliteAccess {
         orgName: field.name,
       })),
     }
-    const values = rows
-      .map(
-        (row) =>
-          `SELECT ${row.map((value, i) => `${compiler.bind(value)} AS ${sqliteName(fields[i]!.name)}`).join(', ')}`,
-      )
-      .join(' UNION ALL ')
+    // One VALUES of all rows, which SQLite does not count as a compound SELECT, as it does UNION ALL to 500.
+    const values = `SELECT ${fields.map((field, i) => `column${i + 1} AS ${sqliteName(field.name)}`).join(', ')} FROM (VALUES ${rows
+      .map((row) => `(${row.map((value) => compiler.bind(value)).join(', ')})`)
+      .join(', ')})`
     const condition = compiler.expression(where, new Scope([source]), 'where clause')
     const kept = this.all(
       `SELECT rowid_order FROM (SELECT *, ROW_NUMBER() OVER () AS rowid_order FROM (${values})) AS ${sqliteName(alias)} WHERE ${condition.sql}`,

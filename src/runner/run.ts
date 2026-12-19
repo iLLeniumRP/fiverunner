@@ -317,6 +317,7 @@ class World<T> {
     const engine = await Engine.create({
       cfxlua: options.cfxlua,
       ...(options.quickjs === undefined ? {} : { quickjs: options.quickjs }),
+      ...(options.sqlite === undefined ? {} : { sqlite: options.sqlite }),
       epoch: EPOCH,
       output: ({ name }) => output.of(name),
       server: {

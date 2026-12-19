@@ -162,6 +162,7 @@ export class DevSession {
     const engine = await Engine.create({
       cfxlua: options.cfxlua,
       ...(options.quickjs === undefined ? {} : { quickjs: options.quickjs }),
+      ...(options.sqlite === undefined ? {} : { sqlite: options.sqlite }),
       output: ({ name }) => output.of(name),
       server: {
         files: options.project.files(),

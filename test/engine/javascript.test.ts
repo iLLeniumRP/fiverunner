@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs'
 
 import { describe, expect, it } from 'vitest'
 
+import { NodeSqlite } from '../../src/core/db/nodesqlite.ts'
+import { loadSqlite } from '../../src/core/db/sqlite.ts'
+import type { DatabaseClient, DatabaseConnection } from '../../src/core/db/client.ts'
 import { sqliteDatabase } from '../../src/core/engine/oxmysql.ts'
 import { clientOf, createProcess, runCommand, type TestProcess } from './helpers.ts'
 
@@ -181,6 +184,32 @@ console.log('script')`,
       '^1SCRIPT ERROR in microtask: Error: in a microtask^7',
     ])
     expect(lines.at(-1)).toBe('timer')
+  })
+
+  it('run the jobs of promises once the stack is empty, not in the events that scripts emit', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `on('ping', () => console.log('listener'))
+Promise.resolve().then(() => console.log('job'))
+emit('ping')
+console.log('script')`,
+      ),
+    ).toEqual(['listener', 'script', 'job'])
+  })
+
+  it('have Intl, in English and in UTC', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `console.log(Intl.DateTimeFormat().resolvedOptions().timeZone)
+console.log(new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeStyle: 'short' }).format(Date.UTC(2026, 0, 1)))
+console.log(new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(1234567.891))
+console.log(['b', 'c', 'a'].sort(new Intl.Collator().compare).join())`,
+      ),
+    ).toEqual(['UTC', '1 January 2026 at 00:00', '1,234,567.89', 'a,b,c'])
   })
 })
 
@@ -403,6 +432,76 @@ console.log(Buffer.alloc(70000, 'a').toString('latin1').length)`,
     ])
   })
 
+  it('keeps Buffer working for scripts that declare TextEncoder and TextDecoder of their own', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `var TextEncoder = class { encode() { return 'not bytes' } }
+var TextDecoder = class { decode() { return 'not text' } }
+console.log(Buffer.from('héllo').toString('hex'), Buffer.from([104, 105]).toString())`,
+      ),
+    ).toEqual(['68c3a96c6c6f hi'])
+  })
+
+  it('requires ES modules as Node 22 does, with the builtins and the files they import', async () => {
+    const server = await createProcess()
+    server
+      .add('js', {
+        'fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\nserver_script 'main.js'`,
+        'main.js': `const esm = require('./lib/esm.mjs')
+console.log(esm.default, esm.named, typeof esm.join, require('./lib/esm.mjs') === esm)
+console.log(require('typed').kind, require('./lib/detected').detected)
+require('./lib/dynamic.mjs').later.then((value) => console.log('dynamic', value))
+try { require('./lib/awaits.mjs') } catch (error) { console.log(error.message) }`,
+        'lib/esm.mjs': `import { join } from 'node:path'
+import fs from 'fs'
+import { two } from './two.mjs'
+export const named = two + ' ' + typeof fs.readFileSync
+export { join }
+export default 'default'`,
+        'lib/two.mjs': `export const two = 'two'`,
+        'lib/detected.js': `export const detected = 'detected'`,
+        'lib/dynamic.mjs': `export const later = import('./two.mjs').then((module) => module.two)`,
+        'lib/awaits.mjs': `await Promise.resolve()\nexport const never = true`,
+        'node_modules/typed/package.json': `{ "type": "module", "main": "index.js" }`,
+        'node_modules/typed/index.js': `export const kind = 'package of modules'`,
+      })
+      .start()
+    expect(printed(server)).toEqual([
+      'default two function function true',
+      'package of modules detected',
+      'require() cannot be used on an ESM graph with top-level await. Use import() instead. From resources/js/lib/awaits.mjs',
+      'dynamic two',
+    ])
+  })
+
+  it('evaluates ES modules that emit events while they import themselves', async () => {
+    const server = await createProcess()
+    server
+      .add('js', {
+        'fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\nserver_script 'main.js'`,
+        'main.js': `on('ping', () => console.log('listener'))
+console.log(require('./self.mjs').value)`,
+        'self.mjs': `import('./self.mjs').then((module) => console.log('imported', module.value))
+emit('ping')
+export const value = 'evaluated'`,
+      })
+      .start()
+    expect(printed(server)).toEqual(['listener', 'evaluated', 'imported evaluated'])
+  })
+
+  it('has the methods of Node 22 in http and https', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `const { METHODS } = require('http')
+console.log(METHODS.length, METHODS.includes('GET'), METHODS.includes('PATCH'), require('https').METHODS === METHODS)`,
+      ),
+    ).toEqual(['35 true true true'])
+  })
+
   it('has events and streams, for classes old and new', async () => {
     const server = await createProcess()
     expect(
@@ -498,6 +597,43 @@ try { require('http').request('http://localhost') } catch (error) { console.log(
     ])
   })
 
+  it('opens databases of node:sqlite, which connections to the same path share', async () => {
+    const server = await createProcess({
+      nodeSqlite: new NodeSqlite(await loadSqlite(await sqlite)),
+    })
+    expect(
+      run(
+        server,
+        `const { DatabaseSync } = require('node:sqlite')
+const one = new DatabaseSync('data.db')
+one.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, data BLOB)')
+const insert = one.prepare('INSERT INTO t (name, data) VALUES (?, ?)')
+console.log(JSON.stringify(insert.run('a', new Uint8Array([1, 2]))), JSON.stringify(insert.run('b', null)))
+const two = new DatabaseSync('data.db')
+const row = two.prepare('SELECT * FROM t WHERE name = $name').get({ $name: 'a' })
+console.log(row.id, row.name, row.data instanceof Uint8Array, Array.from(row.data).join())
+console.log(two.prepare('SELECT id FROM t WHERE name = :name').get({ name: 'b' }).id, two.prepare('SELECT id FROM t WHERE name = @name').all({ '@name': 'b' }).length)
+console.log(two.prepare('SELECT * FROM t WHERE name = ?').get('c'), JSON.stringify(two.prepare('SELECT name FROM t ORDER BY id').all()))
+const memory = new DatabaseSync(':memory:')
+try { memory.prepare('SELECT * FROM t') } catch (error) { console.log(error.code, error.errcode, error.message) }
+two.function('twice', { deterministic: true }, (value) => value * 2)
+console.log(two.prepare('SELECT twice(id) AS v FROM t WHERE id = 2').get().v)
+const reader = new DatabaseSync('data.db', { readOnly: true })
+console.log(reader.prepare('SELECT COUNT(*) AS n FROM t').get().n)
+try { reader.prepare('DELETE FROM t') } catch (error) { console.log(error.code, error.errcode, error.message) }`,
+      ),
+    ).toEqual([
+      '{"changes":1,"lastInsertRowid":1} {"changes":1,"lastInsertRowid":2}',
+      '1 a true 1,2',
+      '2 1',
+      'undefined [{"name":"a"},{"name":"b"}]',
+      'ERR_SQLITE_ERROR 1 no such table: t',
+      '4',
+      '2',
+      'ERR_SQLITE_ERROR 8 attempt to write a readonly database',
+    ])
+  })
+
   it('is on no client', async () => {
     const test = await clientOf()
     test.client
@@ -511,9 +647,19 @@ try { require('http').request('http://localhost') } catch (error) { console.log(
 })
 
 describe('The port of MySQL', () => {
-  /** What a resource prints that speaks the client end of the protocol of MySQL, with `talk` as its conversation. */
-  async function talk(conversation: string, connectionString: string): Promise<string[]> {
-    const opened: Promise<unknown>[] = []
+  /**
+   * What a resource prints that speaks the client end of the protocol of MySQL, with `talk` as its
+   * conversation, while the server ticks every 50 ms until `until`, after `beside` runs on the
+   * database, once it is open, with the time of the tick.
+   */
+  async function talk(
+    conversation: string,
+    connectionString: string,
+    until = 3000,
+    beside?: (database: DatabaseClient, time: number) => void,
+  ): Promise<string[]> {
+    const opened: Promise<DatabaseClient>[] = []
+    let database: DatabaseClient | undefined
     const open = sqliteDatabase(await sqlite)
     const server = await createProcess({
       database: (options) => {
@@ -551,6 +697,23 @@ const ask = async (socket, data) => {
   socket.write(data)
   return answer(socket)
 }
+const collect = (socket, count) =>
+  new Promise((resolve) => {
+    const list = []
+    const take = (data) => {
+      list.push(...payloads(data))
+      if (list.length < count) return
+      socket.off('data', take)
+      resolve(list)
+    }
+    socket.on('data', take)
+  })
+const connect = async () => {
+  const socket = net.connect(3306, '127.0.0.1')
+  await answer(socket)
+  await ask(socket, packet(1, Buffer.alloc(40)))
+  return socket
+}
 ;(async () => {
   try {
     ${conversation}
@@ -560,8 +723,11 @@ const ask = async (socket, data) => {
 })()`,
       })
       .start()
-    for (let time = 50; time < 3000; time += 50) {
-      await Promise.allSettled(opened.splice(0))
+    for (let time = 50; time < until; time += 50) {
+      for (const result of await Promise.allSettled(opened.splice(0))) {
+        if (result.status === 'fulfilled') database = result.value
+      }
+      if (database !== undefined) beside?.(database, time)
       server.tickAt(time)
     }
     return printed(server)
@@ -606,6 +772,46 @@ console.log(binary[0][0], binary.length, Array.from(binary[9]).join())`,
         '0,0,0,0,0,0,224,63', // DOUBLE
       ].join()}`,
     ])
+  })
+
+  it('executes the statement prepared last for the id 0xffffffff, as MariaDB pipelines them', async () => {
+    const lines = await talk(
+      `const socket = await connect()
+const collected = collect(socket, 8)
+socket.write(Buffer.concat([
+  packet(0, [0x16], 'SELECT ? AS v'),
+  packet(0, [0x17], [0xff, 0xff, 0xff, 0xff], [0, 1, 0, 0, 0], [0, 1, 3, 0, 7, 0, 0, 0]),
+]))
+const replies = await collected
+console.log(replies[0][0], replies[3][0], Array.from(replies[6]).join())`,
+      'mysql://root@localhost/app',
+    )
+    expect(lines).toEqual(['0 1 0,0,7,0,0,0,0,0,0,0'])
+  })
+
+  it('keeps statements waiting for the transactions of other connections, for 50 seconds at most', async () => {
+    let other: DatabaseConnection | undefined
+    const lines = await talk(
+      `const socket = await connect()
+await ask(socket, packet(0, [3], 'CREATE TABLE t (x INT)'))
+const insert = async (value) => {
+  const [reply] = await ask(socket, packet(0, [3], \`INSERT INTO t VALUES (\${value})\`))
+  console.log(value, reply[0], reply[0] === 255 ? reply.readUInt16LE(1) : '', GetGameTimer())
+}
+setTimeout(() => insert(2).then(() => setTimeout(() => insert(4), 1000)), 1200)`,
+      'mysql://root@localhost/app',
+      55_000,
+      (database, time) => {
+        // Another connection writes in transactions from 1000 to 1500, and from 2000 on.
+        if (time === 1000 || time === 2000) {
+          other = database.connection()
+          other.query('BEGIN')
+          other.query(`INSERT INTO t VALUES (${time / 1000})`)
+        }
+        if (time === 1500) other!.query('COMMIT')
+      },
+    )
+    expect(lines).toEqual(['2 0  1550', '4 255 1205 52600'])
   })
 
   it('is the one that the connection string names', async () => {

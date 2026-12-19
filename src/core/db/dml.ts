@@ -293,6 +293,56 @@ function store(
   )
 }
 
+/** MariaDB's error, or warning, for a value that a statement gives a generated column, which it ignores. */
+function generatedValueGiven(
+  connection: Connection,
+  table: TableSchema,
+  column: ColumnSchema,
+  lenient: boolean,
+): void {
+  const message = `The value specified for generated column '${column.name}' in table '${table.name}' has been ignored`
+  if (!lenient) throw new SqlError(1906, 'HY000', message)
+  connection.warn('Warning', 1906, message)
+}
+
+/**
+ * Sets the generated columns of a row to what their expressions give of its other columns, in
+ * the order of the table, as MariaDB computes them. Gives the columns whose values it changed.
+ */
+function generate(
+  connection: Connection,
+  table: TableSchema,
+  row: Map<ColumnSchema, SqlValue>,
+  rowNumber: number,
+  lenient: boolean,
+): ColumnSchema[] {
+  const changed: ColumnSchema[] = []
+  for (const column of table.columns) {
+    if (column.generated === undefined) continue
+    const compiler = connection.compiler(column.generated.source, undefined)
+    // The values of the row are written in, as the expression reads only some of them, and SQLite
+    // refuses parameters that its SQL does not refer to.
+    compiler.inline = true
+    const scope = new Scope([])
+    scope.table = table
+    for (const [other, value] of row) {
+      const type = columnType(other)
+      scope.assigned.set(
+        other.name.toLowerCase(),
+        value === null
+          ? { sql: 'NULL', type }
+          : { sql: compiler.bind(value), type, constant: value },
+      )
+    }
+    const compiled = compiler.expression(column.generated.expr, scope, 'field list')
+    const [result = null] = evaluate(connection, compiler, [compiled]) ?? []
+    const value = store(connection, table, column, result, rowNumber, lenient)
+    if (!sameValue(value, row.get(column) ?? null)) changed.push(column)
+    row.set(column, value)
+  }
+  return changed
+}
+
 /** A scope in which the columns of a table are what a row of VALUES gives them so far: their defaults, until values are given. */
 function valuesScope(compiler: Compiler, table: TableSchema): Scope {
   const scope = new Scope([])
@@ -391,7 +441,10 @@ export function insertRows(
       const at = columns.indexOf(column)
       const raw = at === -1 ? undefined : given[at]
       let value: SqlValue | undefined
-      if (raw === undefined)
+      if (column.generated !== undefined) {
+        if (raw !== undefined) generatedValueGiven(connection, table, column, lenient)
+        value = null
+      } else if (raw === undefined)
         value = defaultValue(connection, table, column, sql, bound, rowNumber, lenient)
       else if (column.autoIncrement && raw === null) value = undefined
       else value = store(connection, table, column, raw, rowNumber, lenient)
@@ -410,6 +463,7 @@ export function insertRows(
       }
       row.set(column, value ?? null)
     }
+    generate(connection, table, row, rowNumber, lenient)
     const found = conflicts(connection, table, row)
     if (found.length > 0) {
       if (insert.replace) {
@@ -565,6 +619,10 @@ function applyUpdate(
   )
   const changed = new Set<ColumnSchema>()
   for (const { column, value } of assignments) {
+    if (column.generated !== undefined) {
+      generatedValueGiven(connection, table, column, lenient)
+      continue
+    }
     const stored = store(connection, table, column, value, rowNumber, lenient)
     row.set(column, stored)
     if (!sameValue(stored, old[table.columns.indexOf(column)] ?? null)) changed.add(column)
@@ -577,6 +635,7 @@ function applyUpdate(
       changed.add(column)
     }
   }
+  for (const column of generate(connection, table, row, rowNumber, lenient)) changed.add(column)
   const touchesKey = table.indexes.some(
     (index) =>
       (index.kind === 'PRIMARY' || index.kind === 'UNIQUE') &&

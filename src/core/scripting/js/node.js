@@ -7,6 +7,13 @@
 ;(function (global, host) {
   'use strict'
 
+  /*
+   * What the shim takes of the global scope, taken once: the scripts of a resource share it, and
+   * bundles declare globals of their own by these names, such as mariadb's TextEncoder of SQL, where
+   * Node's own code keeps to its intrinsics.
+   */
+  const { TextEncoder, TextDecoder, msgpack_pack: pack, msgpack_unpack: unpack } = global
+
   /* Buffer. */
 
   const HEX = '0123456789abcdef'
@@ -1187,12 +1194,17 @@
     return Buffer.concat(['def', '', '', '', name, name].map(encodedText).concat(tail))
   }
 
+  /** Milliseconds a statement waits for the lock of another connection's transaction: innodb_lock_wait_timeout, 50 s. */
+  const LOCK_WAIT_TIMEOUT = 50_000
+
   /** A connection to the port of MySQL, as the server end of its protocol, on FiveRunner's database. */
   function DatabaseSocket() {
     EventEmitter.call(this)
     this.incoming = Buffer.alloc(0)
     this.statements = new Map()
     this.nextStatement = 1
+    /** The commands that came, in order, which wait while the database's lock is another connection's. */
+    this.commands = []
     this.writable = true
     this.readable = true
     const open = () => {
@@ -1262,11 +1274,58 @@
         const sequence = this.incoming[3]
         const payload = this.incoming.subarray(4, 4 + length)
         this.incoming = this.incoming.subarray(4 + length)
-        this.command(sequence, payload)
+        this.commands.push({ sequence, payload, since: undefined })
       }
+      this.drain()
       const done = typeof encoding === 'function' ? encoding : callback
       done?.()
       return true
+    },
+    /**
+     * Runs the commands that came, in order. One whose statement would wait for the transaction of
+     * another connection waits, as MariaDB's do for its locks, until innodb_lock_wait_timeout.
+     */
+    drain() {
+      while (this.commands.length > 0) {
+        const next = this.commands[0]
+        const sql = this.greeted ? this.sqlOf(next.payload) : undefined
+        if (sql !== undefined && host.statementBlocked(sql)) {
+          next.since ??= host.clock()
+          if (host.clock() - next.since < LOCK_WAIT_TIMEOUT) {
+            if (!this.waiting) {
+              this.waiting = true
+              global.setTimeout(() => {
+                this.waiting = false
+                this.drain()
+              }, 1)
+            }
+            return
+          }
+          this.commands.shift()
+          this.fail(
+            next.sequence,
+            1205,
+            'HY000',
+            'Lock wait timeout exceeded; try restarting transaction',
+          )
+          continue
+        }
+        this.commands.shift()
+        this.command(next.sequence, next.payload)
+      }
+    },
+    /** The SQL that a command runs, for those that run statements. */
+    sqlOf(payload) {
+      if (payload[0] === 0x03) return payload.toString('utf8', 1)
+      if (payload[0] === 0x17 && payload.length >= 5)
+        return this.statementOf(payload.readUInt32LE(1))?.sql
+      return undefined
+    },
+    fail(sequence, errno, sqlState, message) {
+      const code = Buffer.alloc(3)
+      code[0] = 0xff
+      code.writeUInt16LE(errno, 1)
+      this.send(sequence + 1, [Buffer.concat([code, Buffer.from(`#${sqlState}${message}`)])])
     },
     command(sequence, payload) {
       // The first packet of a connection is the response to the greeting, whatever its password.
@@ -1290,6 +1349,10 @@
           return this.send(sequence + 1, [OK])
       }
     },
+    /** The statement of an id, where MariaDB's 0xffffffff is the one prepared last, which drivers pipeline execute after. */
+    statementOf(id) {
+      return this.statements.get(id === 0xffffffff ? this.nextStatement - 1 : id)
+    },
     prepare(sequence, sql) {
       const id = this.nextStatement++
       const count = placeholders(sql)
@@ -1302,7 +1365,7 @@
       this.send(sequence + 1, [head, ...parameters, ...(count > 0 ? [EOF] : [])])
     },
     execute(sequence, reader) {
-      const statement = this.statements.get(reader.uint(4))
+      const statement = this.statementOf(reader.uint(4))
       reader.at += 5
       const { count } = statement
       const nulls = reader.bytes.subarray(reader.at, reader.at + ((count + 7) >> 3))
@@ -1321,11 +1384,7 @@
       const result = JSON.parse(host.runStatement(sql, JSON.stringify(values)))
       if (result.error !== undefined) {
         const { message, errno = 1064, sqlState = '42000' } = result.error
-        const code = Buffer.alloc(3)
-        code[0] = 0xff
-        code.writeUInt16LE(errno, 1)
-        const payload = Buffer.concat([code, Buffer.from(`#${sqlState}${message}`)])
-        return this.send(sequence + 1, [payload])
+        return this.fail(sequence, errno, sqlState, message)
       }
       if (result.columns === undefined) {
         const payload = Buffer.concat([
@@ -1449,6 +1508,178 @@
     throw new Error(`FiveRunner does not run ${name} for JavaScript resources`)
   }
 
+  /** http.METHODS of Node 22, which routers such as koa-router's build their methods of. */
+  const HTTP_METHODS = [
+    'ACL',
+    'BIND',
+    'CHECKOUT',
+    'CONNECT',
+    'COPY',
+    'DELETE',
+    'GET',
+    'HEAD',
+    'LINK',
+    'LOCK',
+    'M-SEARCH',
+    'MERGE',
+    'MKACTIVITY',
+    'MKCALENDAR',
+    'MKCOL',
+    'MOVE',
+    'NOTIFY',
+    'OPTIONS',
+    'PATCH',
+    'POST',
+    'PROPFIND',
+    'PROPPATCH',
+    'PURGE',
+    'PUT',
+    'QUERY',
+    'REBIND',
+    'REPORT',
+    'SEARCH',
+    'SOURCE',
+    'SUBSCRIBE',
+    'TRACE',
+    'UNBIND',
+    'UNLINK',
+    'UNLOCK',
+    'UNSUBSCRIBE',
+  ]
+
+  /** The value node:sqlite gives of a column: blobs as Uint8Array, where msgpack unpacks ArrayBuffers. */
+  const sqliteValue = (value) => (value instanceof ArrayBuffer ? new Uint8Array(value) : value)
+
+  const sqliteRow = (row) => {
+    if (row === null || row === undefined) return undefined
+    const object = Object.create(null)
+    for (const [key, value] of Object.entries(row)) object[key] = sqliteValue(value)
+    return object
+  }
+
+  /** The error that node:sqlite throws, of SQLite's message and code. */
+  function sqliteError(error) {
+    const thrown = new Error(error.message)
+    thrown.code = 'ERR_SQLITE_ERROR'
+    thrown.errcode = error.errcode
+    thrown.errstr = error.errstr
+    return thrown
+  }
+
+  /** Values packed for the host, which takes their bytes as an ArrayBuffer. */
+  const packed = (value) => pack(value).buffer
+
+  /** Calls the host's SQLite, which gives { value } or { error } packed. */
+  function sqliteCall(name, ...args) {
+    const result = unpack(host[name](...args))
+    if (result.error !== undefined) throw sqliteError(result.error)
+    return result.value
+  }
+
+  /**
+   * node:sqlite, on FiveRunner's SQLite: each path is a database in memory, which every connection
+   * to the path shares, as they share a file, and which goes with the server.
+   */
+  function sqliteModule() {
+    class StatementSync {
+      #id
+      #sql
+      constructor(id, sql) {
+        this.#id = id
+        this.#sql = sql
+      }
+      get sourceSQL() {
+        return this.#sql
+      }
+      get expandedSQL() {
+        return this.#sql
+      }
+      run(...values) {
+        return sqliteCall('sqliteStatement', this.#id, 'run', packed(values))
+      }
+      get(...values) {
+        return sqliteRow(sqliteCall('sqliteStatement', this.#id, 'get', packed(values)))
+      }
+      all(...values) {
+        return sqliteCall('sqliteStatement', this.#id, 'all', packed(values)).map(sqliteRow)
+      }
+      iterate(...values) {
+        return this.all(...values)[Symbol.iterator]()
+      }
+      columns() {
+        return sqliteCall('sqliteStatement', this.#id, 'columns', packed([])).map((name) => ({
+          name,
+          column: name,
+        }))
+      }
+      setReadBigInts() {}
+      setAllowBareNamedParameters() {}
+      setAllowUnknownNamedParameters() {}
+      setReturnArrays() {}
+    }
+
+    class DatabaseSync {
+      #path
+      #options
+      #id
+      constructor(path, options = {}) {
+        this.#path = String(path)
+        this.#options = options
+        if (options.open !== false) this.open()
+      }
+      get isOpen() {
+        return this.#id !== undefined
+      }
+      get isTransaction() {
+        return sqliteCall('sqliteTransaction', this.#connection())
+      }
+      open() {
+        if (this.#id !== undefined) throw sqliteError({ message: 'database is already open' })
+        this.#id = sqliteCall('sqliteOpen', this.#path, this.#options.readOnly === true)
+      }
+      close() {
+        sqliteCall('sqliteClose', this.#connection())
+        this.#id = undefined
+      }
+      exec(sql) {
+        sqliteCall('sqliteExec', this.#connection(), String(sql))
+      }
+      prepare(sql) {
+        return new StatementSync(
+          sqliteCall('sqlitePrepare', this.#connection(), String(sql)),
+          String(sql),
+        )
+      }
+      function(name, options, fn) {
+        const callback = typeof options === 'function' ? options : fn
+        const settings = typeof options === 'function' ? {} : (options ?? {})
+        const call = (args) => packed(callback(...unpack(args).map(sqliteValue)))
+        sqliteCall(
+          'sqliteFunction',
+          this.#connection(),
+          String(name),
+          settings.deterministic === true,
+          callback.length,
+          call,
+        )
+      }
+      #connection() {
+        if (this.#id === undefined) throw sqliteError({ message: 'database is not open' })
+        return this.#id
+      }
+    }
+
+    return {
+      DatabaseSync,
+      StatementSync,
+      constants: {
+        SQLITE_CHANGESET_OMIT: 0,
+        SQLITE_CHANGESET_REPLACE: 1,
+        SQLITE_CHANGESET_ABORT: 2,
+      },
+    }
+  }
+
   const httpModule = (name) => ({
     Agent: Unreachable,
     Server: Unreachable,
@@ -1457,7 +1688,7 @@
     OutgoingMessage: Writable,
     ServerResponse: Writable,
     STATUS_CODES: {},
-    METHODS: [],
+    METHODS: HTTP_METHODS,
     globalAgent: new Unreachable(),
     request: unreachable(`${name}.request`),
     get: unreachable(`${name}.get`),
@@ -1532,6 +1763,7 @@
       unescape: decodeURIComponent,
     }),
     readline: () => ({ createInterface: unreachable('readline.createInterface') }),
+    sqlite: () => sqliteModule(),
     stream: () => Stream,
     'stream/promises': () => Stream.promises,
     'stream/web': () => ({
@@ -1629,27 +1861,111 @@
 
   const loaded = new Map()
 
+  /** The "type" of the package.json nearest to a directory, which tells whether its .js files are ES modules. */
+  const packageTypes = new Map()
+  function packageType(directory) {
+    if (packageTypes.has(directory)) return packageTypes.get(directory)
+    const manifest = host.readPath(`${directory}/package.json`)
+    const parent = pathModule.dirname(directory)
+    const type =
+      manifest !== undefined
+        ? (JSON.parse(new TextDecoder().decode(manifest)).type ?? 'commonjs')
+        : parent === directory || directory === '.' || directory === '/'
+          ? 'commonjs'
+          : packageType(parent)
+    packageTypes.set(directory, type)
+    return type
+  }
+
+  /** Statements that only ES modules have, which Node 22 detects modules by when CommonJS fails to parse them. */
+  const MODULE_SYNTAX =
+    /^\s*(import\s*[\w*{'"]|export\s+[\w*{]|export\s+default\b)|\bimport\.meta\b/m
+
+  /**
+   * An ES module that require loads, as Node 22 does: QuickJS evaluates it, and the modules it
+   * imports, which FiveRunner's loader finds as require does. Its namespace is what require gives.
+   */
+  function loadModule(path, source) {
+    const module = {
+      exports: host.evalModule(path, source),
+      id: path,
+      filename: path,
+      loaded: true,
+      paths: [],
+      children: [],
+    }
+    loaded.set(path, module)
+    return module
+  }
+
   /** Runs a CommonJS module of the resource, whose require finds modules from where it is. */
   function loadFile(path, source) {
+    if (
+      path.endsWith('.mjs') ||
+      (path.endsWith('.js') && packageType(pathModule.dirname(path)) === 'module')
+    ) {
+      return loadModule(path, source)
+    }
     const module = { exports: {}, id: path, filename: path, loaded: false, paths: [], children: [] }
-    loaded.set(path, module)
     const dirname = pathModule.dirname(path)
     if (path.endsWith('.json')) {
+      loaded.set(path, module)
       module.exports = JSON.parse(source)
       return module
     }
-    const run = new Function(
-      'exports',
-      'require',
-      'module',
-      '__filename',
-      '__dirname',
-      `${source}\n//# sourceURL=${path}`,
-    )
+    let run
+    try {
+      run = new Function(
+        'exports',
+        'require',
+        'module',
+        '__filename',
+        '__dirname',
+        `${source}\n//# sourceURL=${path}`,
+      )
+    } catch (error) {
+      if (error instanceof SyntaxError && !path.endsWith('.cjs') && MODULE_SYNTAX.test(source)) {
+        return loadModule(path, source)
+      }
+      throw error
+    }
+    loaded.set(path, module)
     run.call(module.exports, module.exports, requireFrom(dirname), module, path, dirname)
     module.loaded = true
     return module
   }
+
+  /** The source of the ES module of a builtin, `node:name`, which imports take its exports of by name. */
+  function builtinSource(name) {
+    const exports = requireBuiltin(name)
+    const own =
+      typeof exports === 'function' ? ['length', 'name', 'prototype', 'caller', 'arguments'] : []
+    const names = Object.getOwnPropertyNames(Object(exports)).filter(
+      (key) => !own.includes(key) && key !== 'default' && /^[A-Za-z_$][\w$]*$/.test(key),
+    )
+    return [
+      `const builtin = globalThis[Symbol.for('fiverunner.builtin')](${JSON.stringify(name)})`,
+      'export default builtin',
+      ...(names.length === 0 ? [] : [`export const { ${names.join(', ')} } = builtin`]),
+    ].join('\n')
+  }
+
+  function requireBuiltin(name) {
+    if (!loaded.has(name)) loaded.set(name, { exports: BUILTINS[name]() })
+    return loaded.get(name).exports
+  }
+
+  Object.defineProperty(global, Symbol.for('fiverunner.builtin'), { value: requireBuiltin })
+
+  /** What an import of `request` in the module `base` names: node:builtin, or the path of a file. */
+  host.resolveImport = (request, base) => {
+    const name = String(request).replace(/^node:/, '')
+    if (Object.hasOwn(BUILTINS, name)) return `node:${name}`
+    const path = resolveModule(request, pathModule.dirname(base))
+    if (path === undefined) throw new Error(`Cannot find module '${request}' imported from ${base}`)
+    return path
+  }
+  host.builtinSource = builtinSource
 
   /**
    * The path of a file that a request names from a directory, as Node finds them.
@@ -1657,7 +1973,7 @@
    * shortcut: reads main of package.json but not exports, read it once a package needs it.
    */
   function resolveFile(base) {
-    const candidates = [base, `${base}.js`, `${base}.json`, `${base}/index.js`]
+    const candidates = [base, `${base}.js`, `${base}.mjs`, `${base}.json`, `${base}/index.js`]
     const main = host.readPath(`${base}/package.json`)
     if (main !== undefined) {
       const entry = JSON.parse(new TextDecoder().decode(main)).main ?? 'index.js'
@@ -1682,10 +1998,7 @@
   function requireFrom(directory) {
     const require = (request) => {
       const name = String(request).replace(/^node:/, '')
-      if (Object.hasOwn(BUILTINS, name)) {
-        if (!loaded.has(name)) loaded.set(name, { exports: BUILTINS[name]() })
-        return loaded.get(name).exports
-      }
+      if (Object.hasOwn(BUILTINS, name)) return requireBuiltin(name)
       const path = resolveModule(request, directory)
       if (path === undefined) {
         const error = new Error(`Cannot find module '${request}'`)

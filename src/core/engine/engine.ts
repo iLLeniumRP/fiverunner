@@ -1,5 +1,7 @@
 import { LuaRuntime } from '../lua/index.ts'
 import { loadJavaScript, type QuickJSWASMModule } from '../scripting/javascript.ts'
+import { NodeSqlite } from '../db/nodesqlite.ts'
+import { loadSqlite } from '../db/sqlite.ts'
 import type { Side } from '../natives/index.ts'
 import { Clock } from './clock.ts'
 import { ResourceManager, type ProcessOutput, type ResourceManagerOptions } from './manager.ts'
@@ -26,6 +28,8 @@ export interface EngineOptions {
   readonly cfxlua: WebAssembly.Module
   /** QuickJS, compiled, which runs the JavaScript of resources. Without it, FiveRunner skips their scripts of JavaScript. */
   readonly quickjs?: WebAssembly.Module
+  /** sqlite3.wasm, compiled, which node:sqlite of the server's JavaScript opens its databases in. Without it, they fail to open. */
+  readonly sqlite?: WebAssembly.Module
   /** Where each process writes what it reports, which it is given as it is created. Nowhere by default. */
   readonly output?: (process: EngineProcess) => ProcessOutput
   /** The options of the server. */
@@ -77,15 +81,12 @@ export class Engine {
     const lua = await createRuntime(options)
     const javascript =
       options.quickjs === undefined ? undefined : await loadJavaScript(options.quickjs)
-    const server = createProcess(
-      options,
-      clock,
-      'server',
-      'server',
-      lua,
-      0,
-      withJavaScript(options.server, javascript),
-    )
+    const nodeSqlite =
+      options.sqlite === undefined ? undefined : new NodeSqlite(await loadSqlite(options.sqlite))
+    const server = createProcess(options, clock, 'server', 'server', lua, 0, {
+      ...withJavaScript(options.server, javascript),
+      ...(nodeSqlite === undefined ? {} : { nodeSqlite }),
+    })
     return new Engine(options, clock, server, javascript)
   }
 

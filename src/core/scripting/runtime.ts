@@ -12,6 +12,7 @@ import {
 } from '../lua/index.ts'
 import type { DirectValue } from '../natives/direct.ts'
 import type { DatabaseConnection } from '../db/client.ts'
+import type { NodeSqlite } from '../db/nodesqlite.ts'
 import type { FileSystem } from '../engine/files.ts'
 import type { NativeCaller } from '../natives/invoker.ts'
 import eventsSource from './lua/events.lua?raw'
@@ -126,6 +127,8 @@ export interface ScriptHost {
   wallClock(): number
   /** On servers, the connection to the database that the mysql2 of JavaScript resources reaches, once it is open. */
   database?(): DatabaseConnection | undefined
+  /** On servers, the databases of node:sqlite, if the host gave FiveRunner's SQLite. */
+  readonly sqlite?: NodeSqlite
   /** The files of the process, as the fs module of JavaScript resources reaches them. */
   readonly files: FileSystem
   /** The directory of the resource in the files of the process. */

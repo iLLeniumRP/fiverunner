@@ -741,15 +741,21 @@ export class Compiler {
       throw new SqlError(1109, '42S02', `Unknown table '${table.name}' in information_schema`)
     }
     const { columns, values } = rows
+    // One VALUES of all rows, which SQLite does not count as a compound SELECT, as it does UNION
+    // ALL to 500, with the text of the metadata in place, as servers have more than the 32766
+    // parameters SQLite takes.
+    const literal = (value: SqlValue) =>
+      typeof value === 'number'
+        ? String(value)
+        : value === null
+          ? 'NULL'
+          : typeof value === 'string'
+            ? `'${value.replace(/'/g, "''")}'`
+            : this.bind(value)
     const select =
       values.length === 0
         ? `SELECT ${columns.map(([column]) => `NULL AS ${sqliteName(column)}`).join(', ')} WHERE 0`
-        : values
-            .map(
-              (row) =>
-                `SELECT ${row.map((value, i) => `${typeof value === 'number' ? String(value) : value === null ? 'NULL' : this.bind(value)} AS ${sqliteName(columns[i]![0])}`).join(', ')}`,
-            )
-            .join(' UNION ALL ')
+        : `SELECT ${columns.map(([column], i) => `column${i + 1} AS ${sqliteName(column)}`).join(', ')} FROM (VALUES ${values.map((row) => `(${row.map(literal).join(', ')})`).join(', ')})`
     const source: Source = {
       alias,
       orgTable: name,
@@ -1958,6 +1964,11 @@ export function columnInformation(column: ColumnSchema, table: TableSchema) {
   const extra = [
     column.autoIncrement ? 'auto_increment' : '',
     column.onUpdateNow ? 'on update current_timestamp()' : '',
+    column.generated === undefined
+      ? ''
+      : column.generated.stored
+        ? 'STORED GENERATED'
+        : 'VIRTUAL GENERATED',
   ]
     .filter((part) => part !== '')
     .join(' ')

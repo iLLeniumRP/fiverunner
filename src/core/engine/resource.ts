@@ -507,6 +507,7 @@ export class Resource {
       files: manager.files,
       resourcePath: this.path,
       database: () => manager.oxmysql?.scriptConnection(),
+      ...(manager.nodeSqlite === undefined ? {} : { sqlite: manager.nodeSqlite }),
       ...(manager.lines === undefined ? {} : { lines: manager.lines }),
       diagnose: (message) => manager.output.diagnose(name, message),
       submitBoundary: (which, id) => manager.submitBoundary(which, id),

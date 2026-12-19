@@ -10,7 +10,6 @@ import type {
 } from './ast.ts'
 import { INTEGER_TYPES } from './ddl.ts'
 import { SqlError } from './lexer.ts'
-import { unsupported } from './parser.ts'
 import type { SqlValue } from './sqlite.ts'
 import type { TimeZone } from '../scripting/time.ts'
 import { datetimeType, decimalType, timeType, type Type } from './types.ts'
@@ -22,8 +21,22 @@ export type ColumnDefault =
   | { readonly kind: 'now'; readonly fsp: number; readonly sql: string }
   | { readonly kind: 'expression'; readonly expr: Expression; readonly sql: string }
 
+/**
+ * A generated column's expression, of the columns of its row, as GENERATED ALWAYS AS gives it:
+ * STORED (PERSISTENT) or VIRTUAL. FiveRunner stores both, which reads the same as MariaDB's.
+ */
+export interface GeneratedColumn {
+  readonly expr: Expression
+  readonly stored: boolean
+  /** The expression as written. */
+  readonly sql: string
+  /** The statement that defined it, whose text the expression's positions index. */
+  readonly source: string
+}
+
 export interface ColumnSchema {
   readonly name: string
+  readonly generated?: GeneratedColumn
   /** The type, with the lengths MariaDB gives types without them, such as INT(11). */
   readonly type: DataType
   readonly nullable: boolean
@@ -399,7 +412,6 @@ function buildColumn(
   table: string,
 ): ColumnSchema {
   const { name } = definition
-  if (definition.generated !== undefined) throw unsupported('generated columns')
   const type = normalizeType(definition.type, name)
   if (type.name === 'VARCHAR' && type.length === undefined)
     throw new SqlError(1064, '42000', `Invalid column definition for '${name}'`)
@@ -447,8 +459,18 @@ function buildColumn(
   if (definition.onUpdate !== undefined && nowFsp(definition.onUpdate) === undefined) {
     throw new SqlError(1294, 'HY000', `Invalid ON UPDATE clause for '${name}' column`)
   }
+  const generated: GeneratedColumn | undefined =
+    definition.generated === undefined
+      ? undefined
+      : {
+          expr: definition.generated.expr,
+          stored: definition.generated.stored,
+          sql: sql.slice(definition.generated.expr.start, definition.generated.expr.end),
+          source: sql,
+        }
   return {
     name,
+    ...(generated === undefined ? {} : { generated }),
     type,
     nullable,
     ...(defaultValue === undefined ? {} : { default: defaultValue }),
@@ -1048,6 +1070,10 @@ function columnText(column: ColumnSchema, table: TableSchema): string {
         : ` COLLATE ${column.collation}`
   }
   if (column.type.name === 'JSON') text += ' CHARACTER SET utf8mb4 COLLATE utf8mb4_bin'
+  if (column.generated !== undefined) {
+    const { sql, stored } = column.generated
+    return `${text} GENERATED ALWAYS AS (${sql}) ${stored ? 'STORED' : 'VIRTUAL'}`
+  }
   if (!column.nullable) text += ' NOT NULL'
   else if (column.type.name === 'TIMESTAMP') text += ' NULL'
   const shown = defaultText(column)

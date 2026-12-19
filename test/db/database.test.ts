@@ -77,6 +77,20 @@ describe('Tables', () => {
     )
   })
 
+  it('have generated columns, which SHOW CREATE TABLE and SHOW COLUMNS show', async () => {
+    const db = await connection(
+      "CREATE TABLE t (a INT, b INT AS (a * 2) STORED, c VARCHAR(20) GENERATED ALWAYS AS (CONCAT('a', a)) VIRTUAL)",
+    )
+    const [[, create]] = rows(db, 'SHOW CREATE TABLE t') as [[string, string]]
+    expect(create).toContain('`b` int(11) GENERATED ALWAYS AS (a * 2) STORED,')
+    expect(create).toContain("`c` varchar(20) GENERATED ALWAYS AS (CONCAT('a', a)) VIRTUAL")
+    expect(rows(db, 'SHOW COLUMNS FROM t').map((row) => row[5])).toEqual([
+      '',
+      'STORED GENERATED',
+      'VIRTUAL GENERATED',
+    ])
+  })
+
   it('that exist are created again by IF NOT EXISTS with a note', async () => {
     const db = await connection(PLAYERS)
     expect(ok(db, PLAYERS).warningStatus).toBe(1)
@@ -242,6 +256,21 @@ describe('Inserts', () => {
     ])
   })
 
+  it('compute generated columns, and fail for values given to them in strict mode', async () => {
+    const db = await connection('CREATE TABLE t (a INT, b INT AS (a * 2) STORED)')
+    ok(db, 'INSERT INTO t (a) VALUES (5)')
+    expect(rows(db, 'SELECT a, b FROM t')).toEqual([[5, 10]])
+    expect(error(db, 'INSERT INTO t (a, b) VALUES (1, 3)')).toBe(
+      "The value specified for generated column 'b' in table 't' has been ignored",
+    )
+    db.query("SET sql_mode = ''")
+    expect(ok(db, 'INSERT INTO t VALUES (1, 3)').warningStatus).toBe(1)
+    expect(rows(db, 'SELECT a, b FROM t ORDER BY a')).toEqual([
+      [1, 2],
+      [5, 10],
+    ])
+  })
+
   it('check foreign keys, with the error MariaDB gives', async () => {
     const db = await connection(
       PLAYERS,
@@ -296,6 +325,19 @@ describe('Updates', () => {
     expect(value(db, 'SELECT last_updated FROM players')).toBe(NOW)
     ok(db, "UPDATE players SET name = 'b'")
     expect(value(db, 'SELECT last_updated FROM players')).toBe(NOW + 60_000)
+  })
+
+  it('compute generated columns again of the columns they change, but fail to set them', async () => {
+    const db = await connection(
+      'CREATE TABLE t (a INT, b INT AS (a * 2) VIRTUAL)',
+      'INSERT INTO t (a) VALUES (1)',
+    )
+    expect(ok(db, 'UPDATE t SET a = 4').changedRows).toBe(1)
+    expect(rows(db, 'SELECT a, b FROM t')).toEqual([[4, 8]])
+    expect(error(db, 'UPDATE t SET b = 1')).toBe(
+      "The value specified for generated column 'b' in table 't' has been ignored",
+    )
+    expect(rows(db, 'SELECT a, b FROM t')).toEqual([[4, 8]])
   })
 
   it('take ORDER BY and LIMIT, and joins of other tables', async () => {
@@ -673,6 +715,15 @@ describe('Information about tables', () => {
         "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_NAME = 'players' AND SUB_PART IS NULL",
       ),
     ).toBe(2)
+  })
+
+  it('is in SHOW and information_schema for more tables than SQLite has terms of compound SELECTs', async () => {
+    const db = await connection()
+    for (let i = 0; i < 600; i++) db.query(`CREATE TABLE t${i} (a INT, b INT)`)
+    expect(
+      value(db, 'SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()'),
+    ).toBe(1200)
+    expect(rows(db, "SHOW TABLES WHERE Tables_in_test = 't599'")).toEqual([['t599']])
   })
 })
 

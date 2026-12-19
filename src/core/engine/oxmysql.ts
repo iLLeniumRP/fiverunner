@@ -371,6 +371,8 @@ interface Waiting {
   readonly sql: string | undefined
   readonly run: (connection: DatabaseConnection) => void
   readonly fail: (error: unknown) => void
+  /** The connection it runs on, for a query of a transaction of startTransaction: one of the pool otherwise. */
+  readonly connection?: DatabaseConnection
 }
 
 /** An operation that starts, with what it completed with as it did. */
@@ -551,13 +553,13 @@ export class OxMysql {
     for (const waiting of [...this.#waiting]) {
       const index = this.#waiting.indexOf(waiting)
       if (index === -1) continue
-      const connection = client.connection()
+      const connection = waiting.connection ?? client.connection()
       if (!connection.blocked(waiting.sql)) {
         this.#waiting.splice(index, 1)
         waiting.run(connection)
         continue
       }
-      connection.release()
+      if (waiting.connection === undefined) connection.release()
       waiting.since ??= now
       if (now - waiting.since >= LOCK_WAIT_TIMEOUT) {
         this.#waiting.splice(index, 1)
@@ -920,14 +922,29 @@ export class OxMysql {
         fail(new Error('Connection used by transaction timed out after 30 seconds.'))
         return
       }
-      let result: JsValue
-      try {
-        result = entry.connection.query(sql, parameters) as JsValue
-      } catch (error) {
-        fail(error)
+      const run = (connection: DatabaseConnection) => {
+        let result: JsValue
+        try {
+          result = connection.query(sql, parameters) as JsValue
+        } catch (error) {
+          fail(error)
+          return
+        }
+        this.#complete(token, true, result)
+      }
+      // SQLite has one writer: a transaction whose statement would write while another's is open
+      // waits for it, as MariaDB's wait for the locks of rows, until innodb_lock_wait_timeout.
+      if (entry.connection.blocked(sql)) {
+        this.#waiting.push({
+          since: this.#host.now(),
+          sql,
+          run,
+          fail,
+          connection: entry.connection,
+        })
         return
       }
-      this.#complete(token, true, result)
+      run(entry.connection)
     })
     return true
   }

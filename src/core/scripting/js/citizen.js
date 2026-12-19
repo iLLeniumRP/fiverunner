@@ -94,6 +94,101 @@
   })
   MachineDate.prototype.constructor = global.Date
 
+  /*
+   * Intl, which QuickJS lacks and resources read as they load, such as ox_core the time zone of
+   * the server and ox_lib a format of dates. Dates of QuickJS are in UTC, so its time zone is UTC.
+   *
+   * shortcut: formats in English, in UTC or the zone of the date, with the fields that options
+   * name; follow ECMA-402 for a resource that shows what it formats to tests.
+   */
+  if (global.Intl === undefined) {
+    const MONTHS = [
+      'January',
+      'February',
+      'March',
+      'April',
+      'May',
+      'June',
+      'July',
+      'August',
+      'September',
+      'October',
+      'November',
+      'December',
+    ]
+    const pad = (value) => String(value).padStart(2, '0')
+
+    class DateTimeFormat {
+      #locale
+      #options
+      constructor(locale, options = {}) {
+        this.#locale = (Array.isArray(locale) ? locale[0] : locale) ?? 'en-US'
+        this.#options = options
+      }
+      resolvedOptions() {
+        return {
+          locale: this.#locale,
+          calendar: 'gregory',
+          numberingSystem: 'latn',
+          timeZone: this.#options.timeZone ?? 'UTC',
+          ...this.#options,
+        }
+      }
+      format(date = global.Date.now()) {
+        const value = new MachineDate(date)
+        const utc = (this.#options.timeZone ?? 'UTC').toUpperCase() === 'UTC'
+        const get = (field) => value[`get${utc ? 'UTC' : ''}${field}`]()
+        const { dateStyle, timeStyle } = this.#options
+        const day = `${get('Date')} ${MONTHS[get('Month')]} ${get('FullYear')}`
+        const time = `${pad(get('Hours'))}:${pad(get('Minutes'))}`
+        if (dateStyle !== undefined && timeStyle !== undefined) return `${day} at ${time}`
+        if (timeStyle !== undefined) return time
+        if (dateStyle !== undefined) return day
+        return `${pad(get('Date'))}/${pad(get('Month') + 1)}/${get('FullYear')}`
+      }
+      formatToParts(date) {
+        return [{ type: 'literal', value: this.format(date) }]
+      }
+    }
+
+    class NumberFormat {
+      #options
+      constructor(_locale, options = {}) {
+        this.#options = options
+      }
+      resolvedOptions() {
+        return { locale: 'en-US', numberingSystem: 'latn', ...this.#options }
+      }
+      format(number) {
+        const { maximumFractionDigits, minimumFractionDigits } = this.#options
+        const digits = maximumFractionDigits ?? minimumFractionDigits
+        const text = digits === undefined ? String(number) : Number(number).toFixed(digits)
+        const [whole, fraction] = text.split('.')
+        const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+        return fraction === undefined ? grouped : `${grouped}.${fraction}`
+      }
+    }
+
+    class Collator {
+      compare(a, b) {
+        return a < b ? -1 : a > b ? 1 : 0
+      }
+      resolvedOptions() {
+        return { locale: 'en-US', usage: 'sort', sensitivity: 'variant' }
+      }
+    }
+
+    // Intl's constructors also construct when called, as Intl.DateTimeFormat().resolvedOptions().
+    const callable = (Class) =>
+      new Proxy(Class, { apply: (target, _self, args) => new target(...args) })
+    global.Intl = {
+      DateTimeFormat: callable(DateTimeFormat),
+      NumberFormat: callable(NumberFormat),
+      Collator: callable(Collator),
+      getCanonicalLocales: (locales) => (locales === undefined ? [] : [].concat(locales)),
+    }
+  }
+
   /* What V8 has of errors, which libraries read as they load. */
 
   /** A frame of a stack, as V8 gives them to Error.prepareStackTrace. */

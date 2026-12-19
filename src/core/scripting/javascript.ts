@@ -10,6 +10,9 @@ import {
 
 import type { LuaRuntime, LuaValue } from '../lua/index.ts'
 import type { DatabaseError } from '../db/client.ts'
+import { NodeSqliteError, type Row, type StatementMode } from '../db/nodesqlite.ts'
+import type { SqlValue } from '../db/sqlite.ts'
+import { pack, unpackObject, type MsgpackObject, type PackedValue } from '../engine/msgpack.ts'
 import { md5, sha1, sha2 } from '../db/hash.ts'
 import { normalizePath } from '../engine/glob.ts'
 import type { DirectValue } from '../natives/direct.ts'
@@ -35,6 +38,44 @@ const decoder = new TextDecoder()
 /** Loads QuickJS, which runs the scripts of JavaScript, from its compiled module. */
 export function loadJavaScript(wasm: WebAssembly.Module): Promise<QuickJSWASMModule> {
   return newQuickJSWASMModuleFromVariant(newVariant(quickjsVariant, { wasmModule: wasm }))
+}
+
+/** A value that node:sqlite binds, of what msgpack packed in the context: by position, or by name in one object. */
+function bindingOf(object: MsgpackObject): SqlValue | Row {
+  switch (object.type) {
+    case 'nil':
+      return null
+    case 'boolean':
+      return object.value ? 1 : 0
+    case 'positive':
+    case 'negative':
+      return Number.isSafeInteger(Number(object.value)) ? Number(object.value) : object.value
+    case 'float32':
+    case 'float64':
+      return object.value
+    case 'str':
+      return decoder.decode(object.bytes)
+    case 'bin':
+      return object.bytes
+    case 'map':
+      return Object.fromEntries(
+        object.entries.map(([key, value]) => [
+          key.type === 'str' ? decoder.decode(key.bytes) : String(bindingOf(key)),
+          bindingOf(value) as SqlValue,
+        ]),
+      )
+    default:
+      throw new NodeSqliteError(
+        'Provided value cannot be bound to SQLite parameter',
+        25,
+        'column index out of range',
+      )
+  }
+}
+
+/** A value of SQLite as msgpack packs it for the context, which has its integers as numbers. */
+function packedOf(value: SqlValue): PackedValue {
+  return typeof value === 'bigint' ? Number(value) : value
 }
 
 /** The digest of `bytes` in hexadecimal, by the name that Node's crypto gives its algorithm. */
@@ -68,6 +109,18 @@ export class JavaScriptRuntime implements ResourceRuntime {
   #callRef!: QuickJSHandle
   #duplicateRef!: QuickJSHandle
   #deleteRef!: QuickJSHandle
+  /** The functions that js/node.js gives the loader of ES modules, on servers. */
+  #resolveImport: QuickJSHandle | undefined
+  #builtinSource: QuickJSHandle | undefined
+  /** The functions of SQL that node:sqlite defined, which SQLite calls as long as the runtime lives. */
+  readonly #sqlFunctions: QuickJSHandle[] = []
+  /**
+   * How deep the host is in calls into the context, which re-enter it as scripts call exports
+   * and events of others that call back. Jobs of promises run as the outermost call returns, as
+   * V8 runs its microtasks once the stack is empty, and never in the middle of a script, such as
+   * a module that is still evaluating.
+   */
+  #depth = 0
   /** Natives without an implementation that the scripts called, by hash. */
   readonly #unimplemented = new Set<bigint>()
   /** The natives that the scripts loaded, by the ids they call them by. */
@@ -108,7 +161,13 @@ export class JavaScriptRuntime implements ResourceRuntime {
   runFile(path: string, source: string | Uint8Array): boolean {
     const name = path.startsWith('@') ? path : `@${this.host.resource}/${path}`
     const text = typeof source === 'string' ? source : decoder.decode(source)
-    const result = this.#vm.evalCode(text, name, { type: 'global' })
+    this.#depth++
+    let result
+    try {
+      result = this.#vm.evalCode(text, name, { type: 'global' })
+    } finally {
+      this.#depth--
+    }
     if (result.error === undefined) {
       result.value.dispose()
       this.#runJobs()
@@ -230,9 +289,12 @@ export class JavaScriptRuntime implements ResourceRuntime {
       this.#callRef,
       this.#duplicateRef,
       this.#deleteRef,
+      ...this.#sqlFunctions,
     ]) {
       handle.dispose()
     }
+    this.#resolveImport?.dispose()
+    this.#builtinSource?.dispose()
     this.#vm.dispose()
     this.#runtime.dispose()
   }
@@ -241,7 +303,10 @@ export class JavaScriptRuntime implements ResourceRuntime {
     const vm = this.#vm
     const { host } = this
     const bridge = vm.newObject()
-    const define = (name: string, fn: (...args: QuickJSHandle[]) => QuickJSHandle | void) => {
+    const define = (
+      name: string,
+      fn: (...args: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | void,
+    ) => {
       const handle = vm.newFunction(name, fn)
       vm.setProp(bridge, name, handle)
       handle.dispose()
@@ -300,6 +365,66 @@ export class JavaScriptRuntime implements ResourceRuntime {
         return vm.newString(JSON.stringify({ error: { message, errno, sqlState } }))
       }
     })
+    define('statementBlocked', (sql) =>
+      host.database?.()?.blocked(vm.getString(sql)) === true ? vm.true : vm.false,
+    )
+    define('evalModule', (path, source) =>
+      this.#evalModule(vm.getString(path), vm.getString(source)),
+    )
+    /** What node:sqlite's calls give the context: { value } or { error }, packed. */
+    const sqlite = (run: (sqlite: NonNullable<ScriptHost['sqlite']>) => PackedValue) => {
+      let reply: PackedValue
+      try {
+        if (host.sqlite === undefined)
+          throw new NodeSqliteError(
+            'FiveRunner opens databases of node:sqlite only with its SQLite, sqlite3.wasm',
+            14,
+            'unable to open database file',
+          )
+        // A get that finds no row gives undefined, which msgpack has as nil.
+        reply = { value: run(host.sqlite) ?? null }
+      } catch (error) {
+        if (!(error instanceof NodeSqliteError)) throw error
+        reply = { error: { message: error.message, errcode: error.errcode, errstr: error.errstr } }
+      }
+      return vm.newArrayBuffer(bufferOf(pack(reply)))
+    }
+    define('sqliteOpen', (path, readOnly) =>
+      sqlite((db) => db.open(vm.getString(path), vm.dump(readOnly) === true)),
+    )
+    define('sqliteClose', (id) => sqlite((db) => (db.close(vm.getNumber(id)), null)))
+    define('sqliteTransaction', (id) => sqlite((db) => db.inTransaction(vm.getNumber(id))))
+    define('sqliteExec', (id, sql) =>
+      sqlite((db) => (db.exec(vm.getNumber(id), vm.getString(sql)), null)),
+    )
+    define('sqlitePrepare', (id, sql) =>
+      sqlite((db) => db.prepare(vm.getNumber(id), vm.getString(sql))),
+    )
+    define('sqliteStatement', (id, mode, values) =>
+      sqlite((db) => {
+        const packed = unpackObject(this.#bytes(values))
+        const bindings = packed.type === 'array' ? packed.items.map(bindingOf) : []
+        return db.statement(
+          vm.getNumber(id),
+          vm.getString(mode) as StatementMode,
+          bindings,
+        ) as PackedValue
+      }),
+    )
+    define('sqliteFunction', (id, name, deterministic, arity, fn) =>
+      sqlite((db) => {
+        const callback = fn.dup()
+        this.#sqlFunctions.push(callback)
+        db.defineFunction(
+          vm.getNumber(id),
+          vm.getString(name),
+          vm.dump(deterministic) === true,
+          vm.getNumber(arity),
+          (args) => this.#callSqlFunction(callback, args),
+        )
+        return null
+      }),
+    )
     const resourcePath = vm.newString(host.resourcePath)
     vm.setProp(bridge, 'resourcePath', resourcePath)
     resourcePath.dispose()
@@ -312,10 +437,95 @@ export class JavaScriptRuntime implements ResourceRuntime {
       this.#callRef = vm.getProp(bridge, 'callRef')
       this.#duplicateRef = vm.getProp(bridge, 'duplicateRef')
       this.#deleteRef = vm.getProp(bridge, 'deleteRef')
+      if (!host.natives.client) {
+        this.#resolveImport = vm.getProp(bridge, 'resolveImport')
+        this.#builtinSource = vm.getProp(bridge, 'builtinSource')
+        this.#runtime.setModuleLoader(
+          (name) => this.#moduleSource(name),
+          (base, request) => this.#resolveModule(base, request),
+        )
+      }
     } finally {
       bridge.dispose()
     }
     this.#run('delete globalThis.__fiverunner', 'citizen:/scripting/js/end.js')
+  }
+
+  /**
+   * Evaluates the ES module of `path`, which require loads as Node 22 does, and gives its
+   * namespace, or throws what it threw. A module that awaits at its top level is refused, as
+   * Node refuses it with ERR_REQUIRE_ASYNC_MODULE.
+   */
+  #evalModule(path: string, source: string): QuickJSHandle | { error: QuickJSHandle } {
+    const vm = this.#vm
+    const result = vm.evalCode(source, path, { type: 'module' })
+    if (result.error !== undefined) return { error: result.error }
+    const state = vm.getPromiseState(result.value)
+    if (state.type === 'fulfilled' && state.notAPromise === true) return state.value
+    result.value.dispose()
+    if (state.type === 'fulfilled') return state.value
+    if (state.type === 'rejected') return { error: state.error }
+    return {
+      error: vm.newError({
+        name: 'Error',
+        message: `require() cannot be used on an ESM graph with top-level await. Use import() instead. From ${path}`,
+      }),
+    }
+  }
+
+  /** The name of the module that `request` imports from `base`: node:builtin, or the path of its file. */
+  #resolveModule(base: string, request: string): string | { error: QuickJSHandle } {
+    const vm = this.#vm
+    const args = [vm.newString(request), vm.newString(base)]
+    try {
+      const result = vm.callFunction(this.#resolveImport!, vm.undefined, ...args)
+      if (result.error !== undefined) return { error: result.error }
+      const name = vm.getString(result.value)
+      result.value.dispose()
+      return name
+    } finally {
+      for (const handle of args) handle.dispose()
+    }
+  }
+
+  /** The source of the module `name`, which #resolveModule gave. */
+  #moduleSource(name: string): string | { error: Error } {
+    const vm = this.#vm
+    if (name.startsWith('node:')) {
+      const handle = vm.newString(name.slice('node:'.length))
+      try {
+        const source = vm.unwrapResult(vm.callFunction(this.#builtinSource!, vm.undefined, handle))
+        const text = vm.getString(source)
+        source.dispose()
+        return text
+      } finally {
+        handle.dispose()
+      }
+    }
+    const bytes = this.host.files.read(normalizePath(name))
+    return bytes === undefined
+      ? { error: new Error(`Cannot find module '${name}'`) }
+      : decoder.decode(bytes)
+  }
+
+  /** Calls a function of SQL that a script defined with node:sqlite, with what SQLite gave it. */
+  #callSqlFunction(callback: QuickJSHandle, args: SqlValue[]): SqlValue {
+    const vm = this.#vm
+    const input = vm.newArrayBuffer(bufferOf(pack(args.map(packedOf))))
+    try {
+      const result = vm.unwrapResult(vm.callFunction(callback, vm.undefined, input))
+      try {
+        const value = bindingOf(unpackObject(this.#bytes(result)))
+        if (typeof value === 'object' && value !== null && !(value instanceof Uint8Array)) {
+          throw new Error('A function of SQL gave an object, which SQLite cannot hold')
+        }
+        return value
+      } finally {
+        result.dispose()
+      }
+    } finally {
+      input.dispose()
+    }
   }
 
   /** Runs one of FiveRunner's own scripts, which do not fail. */
@@ -410,7 +620,13 @@ export class JavaScriptRuntime implements ResourceRuntime {
 
   /** Calls a function of js/citizen.js, and reports what it threw. */
   #call(fn: QuickJSHandle, routine: string, ...args: QuickJSHandle[]): QuickJSHandle | undefined {
-    const result = this.#vm.callFunction(fn, this.#vm.undefined, ...args)
+    this.#depth++
+    let result
+    try {
+      result = this.#vm.callFunction(fn, this.#vm.undefined, ...args)
+    } finally {
+      this.#depth--
+    }
     if (result.error === undefined) return result.value
     this.#report(
       `Error running ${routine} function for resource ${this.host.resource}`,
@@ -422,7 +638,14 @@ export class JavaScriptRuntime implements ResourceRuntime {
 
   /** Runs the jobs of the promises that scripts left, as V8 runs its microtasks. */
   #runJobs(): void {
-    const result = this.#runtime.executePendingJobs()
+    if (this.#depth > 0) return
+    this.#depth++
+    let result
+    try {
+      result = this.#runtime.executePendingJobs()
+    } finally {
+      this.#depth--
+    }
     if (result.error !== undefined) {
       this.#report(`Error running a job of resource ${this.host.resource}`, result.error)
       result.error.dispose()

@@ -20,6 +20,7 @@ import {
   type Side,
 } from '../natives/index.ts'
 import type { QuickJSWASMModule } from '../scripting/javascript.ts'
+import type { NodeSqlite } from '../db/nodesqlite.ts'
 import {
   CLOCK_START,
   type ResourceRuntime,
@@ -90,6 +91,8 @@ export interface ResourceManagerOptions {
   readonly lua: LuaRuntime
   /** QuickJS, which runs the process's scripts of JavaScript: none by default, which skips them. */
   readonly javascript?: QuickJSWASMModule
+  /** The databases of node:sqlite for the process's JavaScript: none by default, which fails to open them. */
+  readonly nodeSqlite?: NodeSqlite
   /** Milliseconds since the process started. It must not go back. */
   readonly time: () => number
   readonly output: ProcessOutput
@@ -154,6 +157,7 @@ export class ResourceManager {
   readonly side: Side
   readonly lua: LuaRuntime
   readonly javascript: QuickJSWASMModule | undefined
+  readonly nodeSqlite: NodeSqlite | undefined
   readonly output: ProcessOutput
   /** What the process's code may access, as FiveM's security keeps it. */
   readonly security = new Security()
@@ -280,6 +284,7 @@ export class ResourceManager {
     this.side = options.side
     this.lua = options.lua
     this.javascript = options.javascript
+    this.nodeSqlite = options.nodeSqlite
     this.output = options.output
     this.#time = options.time
     this.#wallClock = options.wallClock ?? Date.now
