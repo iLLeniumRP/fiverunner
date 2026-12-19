@@ -511,7 +511,10 @@ export class Connection implements SqliteAccess {
     try {
       statement ??= parseStatement(sql)
       const owner = database.transactionOwner
-      if (owner !== undefined && owner !== this && !LOCK_FREE.has(statement.kind)) {
+      // COMMIT and ROLLBACK outside of a transaction do nothing, as MariaDB's: a statement that changed a
+      // table committed this connection's transaction, and another connection may have opened one since.
+      const noOp = (statement.kind === 'commit' || statement.kind === 'rollback') && !this.inTransaction
+      if (owner !== undefined && owner !== this && !noOp && !LOCK_FREE.has(statement.kind)) {
         throw new Error(
           `Connection ${this.id} ran a statement while connection ${owner.id} had a transaction open`,
         )

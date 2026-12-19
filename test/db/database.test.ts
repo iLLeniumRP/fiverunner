@@ -636,6 +636,25 @@ describe('Transactions', () => {
     a.query('ROLLBACK')
     expect(rows(b, 'SELECT x FROM t')).toEqual([])
   })
+
+  it('let a connection whose transaction a table change committed COMMIT while another has one open', async () => {
+    const db = await database()
+    const a = db.connect()
+    const b = db.connect()
+    a.query('CREATE TABLE t (x INT)')
+    a.query('BEGIN')
+    a.query('CREATE TABLE u (y INT)')
+    b.query('BEGIN')
+    b.query('INSERT INTO t VALUES (1)')
+    // a's transaction already ended: its COMMIT and ROLLBACK do nothing and wait for nothing.
+    a.query('COMMIT')
+    a.query('ROLLBACK')
+    expect(() => a.query('INSERT INTO t VALUES (2)')).toThrow(
+      'Connection 1 ran a statement while connection 2 had a transaction open',
+    )
+    b.query('COMMIT')
+    expect(rows(a, 'SELECT x FROM t')).toEqual([[1]])
+  })
 })
 
 describe('ALTER TABLE', () => {

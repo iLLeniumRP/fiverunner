@@ -246,7 +246,10 @@ class SqliteConnection implements DatabaseConnection {
   blocked(sql?: string): boolean {
     const owner = this.#connection.database.transactionOwner
     if (owner === undefined || owner === this.#connection) return false
-    return sql === undefined || !locksNothing(sql)
+    if (sql === undefined) return true
+    // COMMIT and ROLLBACK outside of a transaction do nothing (see the connection's statement).
+    if (!this.#connection.inTransaction && /^\s*(COMMIT|ROLLBACK)\b/i.test(sql)) return false
+    return !locksNothing(sql)
   }
 
   release(): void {
