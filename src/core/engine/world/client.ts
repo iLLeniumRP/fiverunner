@@ -179,7 +179,7 @@ export class ClientEntity {
     this.vehicle = undefined
   }
 
-  /** Puts and turns the entity as a sync tree says, and gives it the model and the health of the tree, if a client synced one. */
+  /** Puts and turns the entity as a sync tree says, and gives it the model, the health and the damage and dirt of vehicles of the tree, if a client synced one. */
   take(state: SyncState): void {
     this.moveTo(...fromSector(state.position))
     const { orientation } = state
@@ -195,6 +195,19 @@ export class ClientEntity {
     this.plateIndex = state.plateIndex ?? this.plateIndex
     this.weapon = state.weapon ?? this.weapon
     if (state.vehicle !== undefined) this.syncedVehicle = [state.vehicle, state.vehicleSeat ?? -1]
+    const { parts } = this
+    parts.dirtLevel = state.dirtLevel ?? parts.dirtLevel
+    parts.engineHealth = state.engineHealth ?? parts.engineHealth
+    parts.bodyHealth = state.bodyHealth ?? parts.bodyHealth
+    parts.petrolTankHealth = state.petrolTankHealth ?? parts.petrolTankHealth
+    if (state.burstTyres !== undefined) {
+      parts.burstTyres.clear()
+      for (const [index, onRim] of state.burstTyres) parts.burstTyres.set(index, onRim)
+    }
+    if (state.brokenWindows !== undefined) {
+      parts.smashedWindows.clear()
+      for (const index of state.brokenWindows) parts.smashedWindows.add(index)
+    }
   }
 }
 

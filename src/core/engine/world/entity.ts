@@ -75,9 +75,10 @@ export type Orientation =
 /**
  * What the sync tree of an entity holds, as FiveM's server reads it:
  * where it is, how it turns, its model, its population, the hash of the
- * resource whose script created it, which is 0 for none, and the health
- * and the vehicles of peds that clients synced, which the trees of server
- * setters have none of yet.
+ * resource whose script created it, which is 0 for none, and what clients
+ * synced of how it moves, what it is attached to, the health and the
+ * vehicles of peds and the health, the damage and the dirt of vehicles,
+ * which the trees of server setters have none of yet.
  */
 export interface SyncState {
   position: SectorPosition
@@ -85,6 +86,10 @@ export interface SyncState {
   model: number
   popType: number
   scriptHash: number
+  /** How fast the entity moves, in metres a second, as CPhysicalVelocityDataNode holds it: in sixteenths. */
+  velocity?: readonly [x: number, y: number, z: number]
+  /** The object id of the entity that the entity is attached to, if it is attached to one that is networked, as its attach node holds it. */
+  attachedTo?: number
   /** The health of a ped or of a vehicle. */
   health?: number
   /** The most health a ped can have. */
@@ -99,6 +104,16 @@ export interface SyncState {
   /** The text of the number plate of a vehicle, and its style, as CVehicleAppearanceDataNode holds them. */
   plate?: string
   plateIndex?: number
+  /** The dirt level of a vehicle, in whole numbers, as CVehicleAppearanceDataNode holds it. */
+  dirtLevel?: number
+  /** The health of the engine, the body and the petrol tank of a vehicle, in whole numbers, as CVehicleHealthDataNode holds them. */
+  engineHealth?: number
+  bodyHealth?: number
+  petrolTankHealth?: number
+  /** The burst tyres of a vehicle, by their indices, and whether they are burst to the rims, as CVehicleHealthDataNode holds them. */
+  burstTyres?: readonly (readonly [index: number, onRim: boolean])[]
+  /** The indices of the smashed windows of a vehicle, as CVehicleDamageStatusDataNode holds them. */
+  brokenWindows?: readonly number[]
 }
 
 /** A client of a server, as its game state knows it. */

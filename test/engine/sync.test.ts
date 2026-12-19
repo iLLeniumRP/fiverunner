@@ -154,6 +154,60 @@ end)`,
     ])
   })
 
+  it('sync the damage and the dirt of vehicles in whole numbers, and what entities are attached to', async () => {
+    const test = await session(
+      `RegisterNetEvent('vehicle', function(netId, objectNetId)
+    local vehicle = NetworkGetEntityFromNetworkId(netId)
+    local object = NetworkGetEntityFromNetworkId(objectNetId)
+    local ped = GetPlayerPed(source)
+    print(GetVehicleEngineHealth(vehicle), GetVehicleBodyHealth(vehicle), GetVehiclePetrolTankHealth(vehicle), GetVehicleDirtLevel(vehicle), GetVehicleBodyHealth(ped))
+    print(IsVehicleTyreBurst(vehicle, 0, false), IsVehicleTyreBurst(vehicle, 0, true), IsVehicleTyreBurst(vehicle, 1, false), IsVehicleTyreBurst(vehicle, 1, true), IsVehicleTyreBurst(vehicle, 2, false), IsVehicleTyreBurst(ped, 0, false))
+    print(IsVehicleWindowIntact(vehicle, 0), IsVehicleWindowIntact(vehicle, 1), IsVehicleWindowIntact(vehicle, 2), IsVehicleWindowIntact(vehicle, 8), IsVehicleWindowIntact(ped, 0))
+    print(GetEntityAttachedTo(object) == vehicle, GetEntityAttachedTo(vehicle), IsPedAPlayer(ped), IsPedAPlayer(vehicle), IsPedAPlayer(0))
+    print(pcall(IsPedAPlayer, 5))
+end)`,
+      withAdder(`local vehicle = CreateVehicle(adder, 0.0, 0.0, 0.0, 0.0, true, false)
+    SetVehicleEngineHealth(vehicle, 650.75)
+    SetVehicleBodyHealth(vehicle, -10.5)
+    SetVehiclePetrolTankHealth(vehicle, 400.0)
+    SetVehicleDirtLevel(vehicle, 7.9)
+    SetVehicleTyreBurst(vehicle, 0, false, 1000.0)
+    SetVehicleTyreBurst(vehicle, 1, true, 1000.0)
+    SmashVehicleWindow(vehicle, 1)
+    RollDownWindow(vehicle, 2)
+    local object = CreateObject(adder, 0.0, 0.0, 0.0, true, false, false)
+    AttachEntityToEntity(object, vehicle, 0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, false, false, false, false, 2, true)
+    Wait(0)
+    TriggerServerEvent('vehicle', NetworkGetNetworkIdFromEntity(vehicle), NetworkGetNetworkIdFromEntity(object))`),
+    )
+    expect([...step(test), ...step(test), ...step(test)]).toEqual([
+      'server [script:srv] 650.0\t-10.0\t400.0\t7.0\t0.0',
+      // FiveM's server tells of tyres burst to their rims only when asked completely, and of others only when not.
+      'server [script:srv] 1\tfalse\tfalse\t1\tfalse\tfalse',
+      // Windows that are rolled down are whole, and peds have no windows.
+      'server [script:srv] 1\tfalse\t1\tfalse\tfalse',
+      'server [script:srv] true\t0\t1\tfalse\tfalse',
+      'server [script:srv] false\tnative 00000000404794ca: Tried to access invalid entity: 5',
+    ])
+  })
+
+  it('sync how fast they go, which servers know nothing of until then', async () => {
+    const test = await session(
+      `local created = CreatePed(4, 'mp_m_freemode_01', 1000.0, 0.0, 0.0, 0.0, true, false)
+RegisterNetEvent('speed', function()
+    local ped = GetPlayerPed(source)
+    print(GetEntitySpeed(ped), GetEntityVelocity(ped), GetEntitySpeed(created), GetEntityVelocity(created))
+end)`,
+      `RegisterCommand('speed', function() TriggerServerEvent('speed') end, false)`,
+    )
+    test.client.manager.world!.input.keyDown('D')
+    step(test)
+    test.client.manager.console.commands.invoke('speed', '')
+    expect([...step(test), ...step(test)]).toEqual([
+      'server [script:srv] 5.0\tvec3(5.000000, 0.000000, 0.000000)\t0.0\tvec3(0.000000, 0.000000, 0.000000)',
+    ])
+  })
+
   it('are removed on servers as their clients delete them, and their object ids are free once servers took it', async () => {
     const test = await session(
       `AddEventHandler('entityRemoved', function(entity) print('removed', entity, NetworkGetNetworkIdFromEntity(entity)) end)
@@ -538,6 +592,33 @@ end, false)`,
       'bob: DeleteEntity was given an entity that another client owns, which GTA V does not delete until it has control of it.',
       'bob: DeleteEntity was given an entity that another client owns, which GTA V does not delete until it has control of it.',
     ])
+  })
+
+  it('are clones with the damage and the dirt that their owners synced', async () => {
+    const test = await session(
+      '',
+      withAdder(`local vehicle = CreateVehicle(adder, 5.0, 0.0, 1.0, 0.0, true, false)
+    SetVehicleBodyHealth(vehicle, 550.5)
+    SetVehicleDirtLevel(vehicle, 3.5)
+    SetVehicleTyreBurst(vehicle, 2, true, 1000.0)
+    SmashVehicleWindow(vehicle, 3)`),
+    )
+    const { bob } = await bobOf(test)
+    bob
+      .add('bob', {
+        'fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\nclient_script 'main.lua'`,
+        'main.lua': `RegisterCommand('clone', function()
+    local vehicle = NetworkGetEntityFromNetworkId(2)
+    print(GetVehicleBodyHealth(vehicle), GetVehicleDirtLevel(vehicle), IsVehicleTyreBurst(vehicle, 2, true), IsVehicleWindowIntact(vehicle, 3), IsVehicleWindowIntact(vehicle, 0))
+end, false)`,
+      })
+      .start()
+    for (let i = 0; i < 3; i++) {
+      step(test)
+      bob.tickAt(test.client.time)
+    }
+    bob.manager.console.commands.invoke('clone', '')
+    expect(printed(bob)).toEqual(['[script:bob] 550.0\t3.0\t1\tfalse\t1'])
   })
 
   it('are removed on clients that know of them as servers delete them', async () => {

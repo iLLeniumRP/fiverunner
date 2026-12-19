@@ -926,3 +926,55 @@ console.log(typeof window, typeof global, GetEntityModel(ped) === GetHashKey('pl
     expect(test.client.diagnostics).toEqual([])
   })
 })
+
+describe('Natives of JavaScript on servers', () => {
+  it("are Lua's, which read what clients synced of peds, and know the peds of players", async () => {
+    const test = await clientOf()
+    const { netId } = test.player
+    test.server
+      .add('lua', {
+        'fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\nserver_script 'main.lua'`,
+        'main.lua': `local ped = CreatePed(4, 'mp_m_freemode_01', 1.0, 2.0, 3.0, 0.0, true, false)
+RegisterCommand('lua', function()
+    for _, entity in ipairs({ ped, GetPlayerPed('${netId}') }) do
+        print(GetEntityHealth(entity), IsPedAPlayer(entity), GetPedMaxHealth(entity), GetEntitySpeed(entity), IsPedRagdoll(entity))
+    end
+end, false)`,
+      })
+      .start()
+    start(
+      test.server,
+      `const ped = CreatePed(4, 'mp_m_freemode_01', 1.0, 2.0, 3.0, 0.0, true, false)
+RegisterCommand('js', () => {
+  for (const entity of [ped, GetPlayerPed('${netId}')]) {
+    console.log(GetEntityHealth(entity), IsPedAPlayer(entity), GetPedMaxHealth(entity), GetEntitySpeed(entity), IsPedRagdoll(entity))
+  }
+}, false)`,
+    )
+    const read = () => {
+      runCommand(test.server.manager, 'lua')
+      runCommand(test.server.manager, 'js')
+      return test.server.take().filter((line) => line.startsWith('[script:'))
+    }
+    // The server created the peds, whose trees have no health until the client that they are handed to syncs them.
+    expect(read()).toEqual([
+      '[script:lua] 0\tfalse\t0\t0.0\tfalse',
+      '[script:lua] 200\t1\t200\t0.0\tfalse',
+      '[script:js] 0 false 0 0 false',
+      '[script:js] 200 true 200 0 false',
+    ])
+    test.client.manager.world!.input.keyDown('W')
+    for (let i = 0; i < 3; i++) {
+      test.server.tickAt(test.server.time + 10)
+      test.client.tickAt(test.client.time + 10)
+    }
+    test.server.tickAt(test.server.time + 10)
+    expect(read()).toEqual([
+      '[script:lua] 200\tfalse\t200\t0.0\tfalse',
+      '[script:lua] 200\t1\t200\t5.0\tfalse',
+      '[script:js] 200 false 200 0 false',
+      '[script:js] 200 true 200 5 false',
+    ])
+    expect(test.server.diagnostics).toEqual([])
+  })
+})

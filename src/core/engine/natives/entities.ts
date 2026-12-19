@@ -1272,6 +1272,47 @@ function serverEntityNatives(): NativeDefinition<NativeContext>[] {
       { name: 'GET_PED_ARMOUR', result: 'int', params: ['Ped ped'] },
       (ctx: NativeContext, ped) => pedStateOf(ctx, ped)?.armour ?? 0,
     ),
+    // FiveM's server reads it of any entity, of whose trees those of peds alone have it.
+    defineNative(
+      { name: 'GET_PED_MAX_HEALTH', result: 'int', params: ['Ped ped'] },
+      (ctx: NativeContext, ped) => entityOf(ctx, ped)?.state.maxHealth ?? 0,
+    ),
+    defineNative(
+      { name: 'IS_PED_A_PLAYER', result: 'BOOL', params: ['Ped ped'] },
+      (ctx: NativeContext, ped) => entityOf(ctx, ped)?.type === NetObjType.player,
+    ),
+    // Nothing knocks peds down, so the tree of no ped says that it ragdolls, but FiveM's server fails for handles of no entity.
+    defineNative(
+      { name: 'IS_PED_RAGDOLL', result: 'BOOL', params: ['Ped ped'] },
+      (ctx: NativeContext, ped) => {
+        entityOf(ctx, ped)
+        return false
+      },
+    ),
+    // The trees of entities have no velocity until their owners sync them.
+    defineNative(
+      { name: 'GET_ENTITY_VELOCITY', result: 'Vector3', params: ['Entity entity'] },
+      (ctx: NativeContext, entity) => {
+        const [x, y, z] = entityOf(ctx, entity)?.state.velocity ?? [0, 0, 0]
+        return { x, y, z }
+      },
+    ),
+    defineNative(
+      { name: 'GET_ENTITY_SPEED', result: 'float', params: ['Entity entity'] },
+      (ctx: NativeContext, entity) => {
+        const velocity = entityOf(ctx, entity)?.state.velocity
+        return velocity === undefined ? 0 : Math.fround(Math.hypot(...velocity))
+      },
+    ),
+    defineNative(
+      { name: 'GET_ENTITY_ATTACHED_TO', result: 'Entity', params: ['Entity entity'] },
+      (ctx: NativeContext, entity) => {
+        const objectId = entityOf(ctx, entity)?.state.attachedTo
+        const gameState = gameStateOf(ctx)
+        const parent = objectId === undefined ? undefined : gameState.byObjectId(objectId)
+        return parent === undefined ? 0 : gameState.handleOf(parent)
+      },
+    ),
     defineNative(
       { name: 'GET_GAME_POOL', result: 'object', params: ['char* poolName'] },
       (ctx: NativeContext, poolName) =>

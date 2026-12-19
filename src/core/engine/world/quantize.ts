@@ -61,6 +61,11 @@ export function syncSignedFloat(bits: number, divisor: number, value: number): n
   return f(f(Math.trunc(f(f(value / divisor) * max)) / max) * divisor)
 }
 
+/** A component of a velocity as clients sync it: in 12 bits with a sign, of sixteenths of a metre a second, truncated toward 0. */
+export function syncVelocity(value: number): number {
+  return ((f(value) * 16) | 0) * 0.0625
+}
+
 /** A position as clients sync it: its sector, and where in it in 12 bits of 54 metres for x and y and of 69 for z. */
 export function syncSector(x: number, y: number, z: number): SectorPosition {
   const exact = toSector(x, y, z)

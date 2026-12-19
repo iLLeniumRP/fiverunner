@@ -28,7 +28,7 @@ function serverHandleOf(ctx: NativeContext, objectId: number): number {
   return found === undefined ? 0 : gameState.handleOf(found)
 }
 
-/** Natives of the seats of vehicles, which peds are in, and of their plates. */
+/** Natives of the seats of vehicles, which peds are in, and of their plates, and on servers of their damage and dirt. */
 export function vehicleNatives(side: Side): NativeDefinition<NativeContext>[] {
   return side === 'server' ? serverNatives() : clientNatives()
 }
@@ -323,7 +323,8 @@ function clientNatives(): NativeDefinition<NativeContext>[] {
 /**
  * The natives of FiveM's server of the seats and the plates of vehicles, which read the
  * trees of peds, and the occupants that the server seats in vehicles as
- * it takes them.
+ * it takes them, and of the damage and the dirt of vehicles, which read
+ * their trees.
  */
 function serverNatives(): NativeDefinition<NativeContext>[] {
   const pedOf = (ctx: NativeContext, handle: number) => serverOfType(ctx, handle, EntityType.ped)
@@ -386,6 +387,51 @@ function serverNatives(): NativeDefinition<NativeContext>[] {
     defineNative(
       { name: 'GET_VEHICLE_NUMBER_PLATE_TEXT_INDEX', result: 'int', params: ['Vehicle vehicle'] },
       (ctx: NativeContext, vehicle) => vehicleOf(ctx, vehicle)?.state.plateIndex ?? 0,
+    ),
+    // FiveM's server reads these of any entity, of whose trees those of vehicles alone have them, once their owners synced them.
+    ...(
+      [
+        ['GET_VEHICLE_ENGINE_HEALTH', 'engineHealth'],
+        ['GET_VEHICLE_BODY_HEALTH', 'bodyHealth'],
+        ['GET_VEHICLE_PETROL_TANK_HEALTH', 'petrolTankHealth'],
+        ['GET_VEHICLE_DIRT_LEVEL', 'dirtLevel'],
+      ] as const
+    ).map(([name, key]) =>
+      defineNative(
+        { name, result: 'float', params: ['Vehicle vehicle'] },
+        (ctx: NativeContext, vehicle) => entityOf(ctx, vehicle)?.state[key] ?? 0,
+      ),
+    ),
+    defineNative(
+      {
+        name: 'IS_VEHICLE_TYRE_BURST',
+        result: 'BOOL',
+        params: ['Vehicle vehicle', 'int wheelID', 'BOOL completely'],
+      },
+      (ctx: NativeContext, vehicle, wheelID, completely) => {
+        const tyres = entityOf(ctx, vehicle)?.state.burstTyres
+        if (tyres === undefined || wheelID < 0 || wheelID > 15) return false
+        const onRim = tyres.find(([index]) => index === wheelID)?.[1]
+        // FiveM's server tells of a tyre burst to its rim only when asked completely, and of others only when not.
+        return onRim === completely
+      },
+    ),
+    // Windows that are rolled down are intact in the trees, which tell those that are smashed.
+    defineNative(
+      {
+        name: 'IS_VEHICLE_WINDOW_INTACT',
+        result: 'BOOL',
+        params: ['Vehicle vehicle', 'int windowIndex'],
+      },
+      (ctx: NativeContext, vehicle, windowIndex) => {
+        const windows = entityOf(ctx, vehicle)?.state.brokenWindows
+        return (
+          windows !== undefined &&
+          windowIndex >= 0 &&
+          windowIndex <= 7 &&
+          !windows.includes(windowIndex)
+        )
+      },
     ),
   ]
 }
