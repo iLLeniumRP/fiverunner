@@ -53,6 +53,12 @@ export class Deferral {
   /** The reference to the function that the last card presented with one gives what the client submits. */
   #cardResponse: string | undefined
   #kickReason = PREVENTED
+  /**
+   * The references of the functions playerConnecting gave scripts, which the deferrals hold until the connection
+   * goes, as FiveM's ClientDeferral keeps its callbacks: a resource that lets go of its proxies (Lua deletes the
+   * references it duplicated as it collects them) leaves them to the others, which may not have duplicated them.
+   */
+  readonly #held: string[] = []
 
   constructor(manager: ResourceManager, outcome: DeferralOutcome) {
     this.#manager = manager
@@ -72,6 +78,18 @@ export class Deferral {
   /** Ends the deferrals, as FiveM's server does with those of players it refuses, lets connect or drops. */
   cancel(): void {
     this.#complete()
+  }
+
+  /** Lets go of the functions playerConnecting gave scripts, once the connection is gone. */
+  release(): void {
+    for (const ref of this.#held.splice(0)) this.#manager.deleteFunctionReference(ref)
+  }
+
+  /** Holds the reference of a function of the connection while the deferrals live. */
+  #hold(ref: Extension): Extension {
+    const held = this.#manager.duplicateFunctionReference(decoder.decode(ref.data))
+    if (held !== null) this.#held.push(held)
+    return ref
   }
 
   /**
@@ -106,20 +124,22 @@ export class Deferral {
    */
   callbacks(): Record<string, Extension> {
     const create = (name: string, fn: (resource: string, args: readonly MsgpackObject[]) => void) =>
-      this.#manager.callbacks.create((args) => {
-        const resource = this.#manager.currentResource?.name
-        if (this.#completed || resource === undefined) return
-        try {
-          if (args.type !== 'array')
-            throw new ConversionError(
-              'arguments that are no array, which msgpack fails to convert to a vector',
-            )
-          fn(resource, args.items)
-        } catch (error) {
-          if (!(error instanceof ConversionError)) throw error
-          this.#diagnose(`deferrals.${name}`, resource, error)
-        }
-      })
+      this.#hold(
+        this.#manager.callbacks.create((args) => {
+          const resource = this.#manager.currentResource?.name
+          if (this.#completed || resource === undefined) return
+          try {
+            if (args.type !== 'array')
+              throw new ConversionError(
+                'arguments that are no array, which msgpack fails to convert to a vector',
+              )
+            fn(resource, args.items)
+          } catch (error) {
+            if (!(error instanceof ConversionError)) throw error
+            this.#diagnose(`deferrals.${name}`, resource, error)
+          }
+        }),
+      )
     return {
       defer: create('defer', (resource) => {
         this.#states.set(resource, {
@@ -183,18 +203,20 @@ export class Deferral {
    * callback, which keeps the last reason it is given.
    */
   kickReasonCallback(): Extension {
-    return this.#manager.callbacks.create((args) => {
-      try {
-        if (args.type !== 'array')
-          throw new ConversionError(
-            'arguments that are no array, which msgpack fails to convert to a vector',
-          )
-        if (args.items.length === 1) this.#kickReason = stringArgument(args.items[0]!)
-      } catch (error) {
-        if (!(error instanceof ConversionError)) throw error
-        this.#diagnose('setKickReason', this.#manager.currentResource?.name ?? '', error)
-      }
-    })
+    return this.#hold(
+      this.#manager.callbacks.create((args) => {
+        try {
+          if (args.type !== 'array')
+            throw new ConversionError(
+              'arguments that are no array, which msgpack fails to convert to a vector',
+            )
+          if (args.items.length === 1) this.#kickReason = stringArgument(args.items[0]!)
+        } catch (error) {
+          if (!(error instanceof ConversionError)) throw error
+          this.#diagnose('setKickReason', this.#manager.currentResource?.name ?? '', error)
+        }
+      }),
+    )
   }
 
   /** Called once playerConnecting ran, which lets what resources asked meanwhile happen. */

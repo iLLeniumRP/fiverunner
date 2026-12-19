@@ -478,6 +478,7 @@ export class Session {
     for (const [netId, holder] of this.#byNetId) {
       if (holder === player) this.#byNetId.delete(netId)
     }
+    this.#deferrals.get(player)?.release()
     this.#deferrals.delete(player)
     this.#starting.delete(player)
     const joined = player.state === 'joined'

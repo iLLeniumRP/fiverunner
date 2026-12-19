@@ -155,6 +155,38 @@ end)`)
     expect(player.state).toBe('joined')
   })
 
+  it('keep the deferral functions while a resource still has them, after another let go of its proxies', async () => {
+    // Resource a (Lua) takes the deferrals and lets go of them: its proxies are collected, which deletes the references
+    // they duplicated. Resource b (JavaScript, which holds references without duplicating them, as ox_core does)
+    // ends its deferral later: its done must still reach the server.
+    const { server, session } =
+      await serverWith(`AddEventHandler('playerConnecting', function(_, _, deferrals)
+    assert(deferrals.done)
+end)
+AddEventHandler('collect', function() collectgarbage() collectgarbage() end)`)
+    server
+      .add('b', {
+        'fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\nserver_script 'main.js'`,
+        'main.js': `let pending
+on('playerConnecting', (_name, _setKickReason, deferrals) => {
+  deferrals.defer()
+  pending = deferrals
+})
+on('finish', () => pending.done())`,
+      })
+      .start()
+    server.take()
+    const trigger = (name: string, resource: string) =>
+      server.manager.events.trigger(name, pack([]), '', server.manager.getResource(resource))
+    const player = session.connect((await newClient()).manager)
+    server.manager.tick()
+    trigger('collect', 'a')
+    trigger('finish', 'b')
+    server.manager.tick()
+    expect(server.take().filter((line) => line.includes('nested ref call'))).toEqual([])
+    expect(player.state).toBe('joined')
+  })
+
   it('wait for the deferrals of every resource, ordered by their names, until one refuses', async () => {
     const { server, session } = await serverWith(`local pending
 AddEventHandler('playerConnecting', function(_, _, deferrals)
