@@ -552,6 +552,40 @@ end)`,
     expect(outcomes(result)).toEqual([['talks to NUI', 'passed']])
   })
 
+  it('answers NUI callbacks that wait for the server, across frames with nothing else to run', async () => {
+    const files = {
+      'resources/bank/fxmanifest.lua': `fx_version 'cerulean'
+game 'gta5'
+client_script 'client.lua'
+server_script 'server.lua'
+ui_page 'index.html'
+file 'index.html'`,
+      'resources/bank/index.html': '<p>bank</p>',
+      'resources/bank/server.lua': `RegisterNetEvent('bank:ask', function(slot)
+    local source = source
+    SetTimeout(1000, function() TriggerClientEvent('bank:answer', source, slot * 2) end)
+end)`,
+      'resources/bank/client.lua': `local waiting
+RegisterNetEvent('bank:answer', function(value) waiting:resolve(value) end)
+RegisterNUICallback('ask', function(data, cb)
+    waiting = promise.new()
+    TriggerServerEvent('bank:ask', data.slot)
+    cb(Citizen.Await(waiting))
+end)`,
+    }
+    const result = await run(
+      `it('waits', function()
+    local ann = fiverunner.connect({ name = 'Ann' })
+    Wait(2000)
+    expect(ann:nuiCallback('bank', 'ask', { slot = 4 })).toBe(8)
+    expect(ann:nuiCallback('bank', 'ask', { slot = 5 })).toBe(10)
+end)`,
+      files,
+      ['ensure bank'],
+    )
+    expect(outcomes(result)).toEqual([['waits', 'passed']])
+  })
+
   it('presses the keys of the keyboards of players, which press controls and run the commands bound to them', async () => {
     const files = {
       'resources/radial/fxmanifest.lua': `fx_version 'cerulean'
