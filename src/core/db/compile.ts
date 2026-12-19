@@ -1519,6 +1519,25 @@ function aliasReference(alias: { readonly name: string; readonly compiled: Compi
   return alias.compiled
 }
 
+/**
+ * Whether a column holds JSON: of the type JSON, or with a CHECK of its own of JSON_VALID of it, as
+ * MariaDB's JSON is LONGTEXT with that check, and it gives either the format json.
+ */
+function isJsonColumn(table: TableSchema, column: ColumnSchema): boolean {
+  if (column.type.name === 'JSON') return true
+  return table.checks.some(({ name, expr }) => {
+    if (!sameName(name, column.name) || expr.kind !== 'call' || expr.name !== 'JSON_VALID')
+      return false
+    const [arg] = expr.args
+    return (
+      expr.args.length === 1 &&
+      arg?.kind === 'column' &&
+      arg.table === undefined &&
+      sameName(arg.name, column.name)
+    )
+  })
+}
+
 /** The source of a table, by an alias. */
 export function tableSource(table: TableSchema, alias: string): Source {
   return {
@@ -1529,7 +1548,7 @@ export function tableSource(table: TableSchema, alias: string): Source {
       name: column.name,
       type: columnType(column),
       sql: `${sqliteName(alias)}.${sqliteName(column.name)}`,
-      json: column.type.name === 'JSON',
+      json: isJsonColumn(table, column),
       orgTable: table.name,
       orgName: column.name,
       schema: column,

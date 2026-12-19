@@ -876,11 +876,12 @@ const [mariadb, greeting] = await greet(0x200, 8)
 const [mysql2] = await greet(0x201, 8)
 const capabilities = greeting.indexOf(0, 1) + 14
 console.log(greeting.readUInt16LE(capabilities) & 1, greeting.readUInt32LE(capabilities + 14))
-await ask(mariadb, packet(0, [3], 'CREATE TABLE t (data JSON, flag TINYINT(1), name VARCHAR(20))'))
+// doc is JSON as ox_core writes it: LONGTEXT with a CHECK of JSON_VALID of it, which MariaDB's JSON is.
+await ask(mariadb, packet(0, [3], 'CREATE TABLE t (data JSON, flag TINYINT(1), name VARCHAR(20), doc LONGTEXT CHECK (JSON_VALID(doc)))'))
 for (const [socket, extended] of [[mariadb, true], [mysql2, false]]) {
-  const replies = collect(socket, 7)
-  socket.write(packet(0, [3], "SELECT data, flag, name, JSON_OBJECT('a', 1) AS object FROM t"))
-  console.log((await replies).slice(1, 5).map((bytes) => definition(bytes, extended)).join(', '))
+  const replies = collect(socket, 8)
+  socket.write(packet(0, [3], "SELECT data, flag, name, doc, JSON_OBJECT('a', 1) AS object FROM t"))
+  console.log((await replies).slice(1, 6).map((bytes) => definition(bytes, extended)).join(', '))
   const prepared = collect(socket, 3)
   socket.write(packet(0, [0x16], 'SELECT ? AS v'))
   // The definition of the parameter, with an empty extended metadata for mariadb's.
@@ -890,9 +891,9 @@ for (const [socket, extended] of [[mariadb, true], [mysql2, false]]) {
     )
     expect(lines).toEqual([
       '0 8',
-      'json 4294967295, none 1, none 60, json 4294967295',
+      'json 4294967295, none 1, none 60, json 4294967295, json 4294967295',
       '25',
-      'none 4294967295, none 1, none 60, none 4294967295',
+      'none 4294967295, none 1, none 60, none 4294967295, none 4294967295',
       '24',
     ])
   })
