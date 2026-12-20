@@ -226,6 +226,21 @@ console.log(['b', 'c', 'a'].sort(new Intl.Collator().compare).join())`,
       ),
     ).toEqual(['UTC', '1 January 2026 at 00:00', '1,234,567.89', 'a,b,c'])
   })
+
+  it('stop after a job of a promise grew the memory of QuickJS', async () => {
+    const server = await createProcess()
+    const resource = server.add('js', {
+      'fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\nserver_script 'main.js'`,
+      'main.js': `Promise.resolve().then(() => {
+  globalThis.kept = new Uint8Array(256 * 1024 * 1024)
+  console.log('grew')
+})`,
+    })
+    resource.start()
+    resource.stop()
+    expect(resource.runtimes).toHaveLength(0)
+    expect(printed(server)).toEqual(['grew'])
+  })
 })
 
 describe('Events of JavaScript', () => {

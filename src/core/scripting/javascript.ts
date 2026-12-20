@@ -4,6 +4,8 @@ import {
   newVariant,
   type BorrowedHeapCharPointer,
   type JSContextPointer,
+  type JSContextPointerPointer,
+  type JSRuntimePointer,
   type JSValueConstPointer,
   type JSValuePointer,
   type QuickJSContext,
@@ -82,6 +84,8 @@ type ScriptResult = ReturnType<QuickJSContext['evalCode']>
 /** What quickjs-emscripten keeps private of a context, which runs the scripts of bytecode as it runs code. */
 interface ContextInternals {
   readonly ctx: { readonly value: JSContextPointer }
+  readonly rt: { readonly value: JSRuntimePointer }
+  readonly module: { _malloc(size: number): number; _free(pointer: number): void }
   readonly memory: {
     newHeapCharPointer(code: string): {
       consume<T>(fn: (pointer: { value: { ptr: BorrowedHeapCharPointer; strlen: number } }) => T): T
@@ -810,22 +814,41 @@ export class JavaScriptRuntime implements ResourceRuntime {
     return undefined
   }
 
-  /** Runs the jobs of the promises that scripts left, as V8 runs its microtasks, and gives how many ran, if it knows. */
+  /**
+   * Runs the jobs of the promises that scripts left, as V8 runs its microtasks, and gives how
+   * many ran, if it knows.
+   *
+   * Not by QuickJSRuntime.executePendingJobs: it reads the context of the last job through a view
+   * of the memory taken before the jobs ran, which a job that grows the memory detaches. It then
+   * reads no context and makes a new one in the runtime, which nothing frees, and JS_FreeRuntime
+   * aborts on it when the resource stops. Every job runs in the one context of the runtime, so
+   * what the jobs gave is read in it.
+   */
   #runJobs(): number | undefined {
     if (this.#depth > 0) return 0
+    const { rt, module, memory } = this.#vm as unknown as ContextInternals
+    const lastContext = module._malloc(4)
     this.#depth++
-    let result
+    let pointer: JSValuePointer
     try {
-      result = this.#runtime.executePendingJobs()
+      pointer = this.#ffi.QTS_ExecutePendingJob(
+        rt.value,
+        -1,
+        lastContext as JSContextPointerPointer,
+      )
     } finally {
       this.#depth--
+      module._free(lastContext)
     }
-    if (result.error !== undefined) {
-      this.#report(`Error running a job of resource ${this.host.resource}`, result.error)
-      result.error.dispose()
-      return undefined
+    const result = memory.heapValueHandle(pointer)
+    if (this.#vm.typeof(result) === 'number') {
+      const ran = this.#vm.getNumber(result)
+      result.dispose()
+      return ran
     }
-    return result.value
+    this.#report(`Error running a job of resource ${this.host.resource}`, result)
+    result.dispose()
+    return undefined
   }
 
   #report(where: string, error: QuickJSHandle): void {
