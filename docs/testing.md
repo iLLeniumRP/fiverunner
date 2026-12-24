@@ -132,7 +132,7 @@ fiverunner.waitFor(function() return #ann:received('bank:balance') > 0 end)
 
 ## Mocks
 
-`fiverunner.mock(name, fn)` has `fn` run in place of the native that the Lua global `name` stands for, on the server, for every resource, for the rest of the test, and `player:mock(name, fn)` on the client of a player. `fn` gets the arguments of the native, and the first of its results is what the native returns, as the type of its result has it: a number, a boolean, a string, a vector3, or anything that msgpack packs for natives that return objects. Natives that FiveRunner does not implement can be mocked too, which gives them what the game would.
+`fiverunner.mock(name, fn)` has `fn` run in place of the native that the Lua global `name` stands for, on the server, for every resource, for the rest of the test, and `player:mock(name, fn)` on the client of a player. `fn` gets the arguments of the native, and the first of its results is what the native returns, as the type of its result has it: a number, a boolean, a string, a vector3, or anything that msgpack packs for natives that return objects. Its other results are what the native writes through its out-parameters, in their order, such as the coordinates that `GetShapeTestResult` gives after its status. Natives that FiveRunner does not implement can be mocked too, which gives them what the game would.
 
 ```lua
 fiverunner.mock('GetEntityCoords', function(entity) return vector3(100.0, 200.0, 30.0) end)

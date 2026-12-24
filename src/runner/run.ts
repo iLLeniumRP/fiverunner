@@ -19,8 +19,9 @@ import {
   type PackedValue,
 } from '../core/engine/msgpack.ts'
 import { LuaFatalError, type WatchdogOptions } from '../core/lua/index.ts'
+import { LuaVector } from '../core/lua/values.ts'
 import { defineNative, type ResultType } from '../core/natives/index.ts'
-import { typeInfo } from '../core/natives/types.ts'
+import { typeInfo, type NativePointer } from '../core/natives/types.ts'
 import { UTC } from '../core/scripting/time.ts'
 import type { Coverage } from './coverage.ts'
 import client from './lua/client.lua?raw'
@@ -413,7 +414,16 @@ class World {
         const native = manager.natives.mock(text(name), (_, ...values) => {
           const results = server.invokeFunctionReference(ref, pack(values as PackedValue[]))
           if (results == null) throw new Error(`the mock of ${text(name)} failed`)
-          return resultOf(native!.sets ?? native!.result, unpackObject(results))
+          const answered = unpackObject(results)
+          // The results after the first are what the native writes through its out-parameters.
+          let next = 1
+          values.forEach((value, at) => {
+            if (!isPointer(value)) return
+            const type = native!.params[at]!.type.slice(0, -1) as ResultType
+            const written = resultOf(type, answered, next++)
+            if (written !== undefined) value.set(pointee(written))
+          })
+          return resultOf(native!.sets ?? native!.result, answered)
         })
         return pack(native !== undefined)
       }
@@ -655,12 +665,12 @@ function plain(object: MsgpackObject): unknown {
 }
 
 /**
- * What the first of the results of a mock gives a native that returns
+ * What a result of a mock, the first unless told, gives a native that returns
  * `type`, as its implementation would return it: numbers, booleans,
  * strings, vectors as their x, y and z, and objects as msgpack.
  */
-function resultOf(type: ResultType, results: MsgpackObject): unknown {
-  const first = results.type === 'array' ? results.items[0] : undefined
+function resultOf(type: ResultType, results: MsgpackObject, at = 0): unknown {
+  const first = results.type === 'array' ? results.items[at] : undefined
   if (first === undefined || first.type === 'nil') return undefined
   if (type === 'void') return undefined
   if (type === 'object') return packObject(first)
@@ -676,6 +686,18 @@ function resultOf(type: ResultType, results: MsgpackObject): unknown {
   if (kind === 'bool') return value !== false && value !== 0
   if (kind === 'string') return typeof value === 'string' ? value : null
   return typeof value === 'number' ? value : typeof value === 'boolean' ? Number(value) : 0
+}
+
+/** Whether an argument of a native is an out-parameter. */
+function isPointer(value: unknown): value is NativePointer<unknown> {
+  return typeof value === 'object' && value !== null && 'get' in value && 'set' in value
+}
+
+/** A value as out-parameters hold it: vectors as Lua has them. */
+function pointee(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return value
+  const { x, y, z } = value as { x: number; y: number; z: number }
+  return new LuaVector('vector3', x, y, z)
 }
 
 function loadedOf(value: unknown): Loaded {

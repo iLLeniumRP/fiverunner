@@ -9,7 +9,7 @@ import {
   type RunOptions,
 } from '../../src/runner/index.ts'
 import { sqlite } from '../db/helpers.ts'
-import { cfxlua } from '../lua/helpers.ts'
+import { cfxlua, quickjsWasm } from '../lua/helpers.ts'
 
 /** Runs `source` as tests/x.test.lua, in a project of `files` that `commands` start. */
 async function run(
@@ -512,6 +512,32 @@ exports('ping', function(player) return GetPlayerPing(player) end)`,
 end)`,
       files,
       ['ensure garage'],
+    )
+    expect(outcomes(result)).toEqual([['mocks', 'passed']])
+  })
+
+  it('mocks the out-parameters of natives with the results after the first', async () => {
+    const files = {
+      'resources/eye/fxmanifest.lua': `fx_version 'cerulean'
+game 'gta5'
+client_scripts { 'client.lua', 'client.js' }`,
+      'resources/eye/client.lua': `exports('lua', function() return GetShapeTestResultIncludingMaterial(1) end)`,
+      'resources/eye/client.js': `exports('js', () => JSON.stringify(GetShapeTestResultIncludingMaterial(1)))`,
+    }
+    const result = await run(
+      `it('mocks', function()
+    local ann = fiverunner.connect({ name = 'Ann' })
+    ann:mock('GetShapeTestResultIncludingMaterial', function() return 2, true, vector3(1.5, 2.0, 3.0), vector3(0, 0, 1), 7, 42 end)
+    local status, hit, coords, normal, material, entity = ann:run('return exports.eye:lua()')
+    expect({ status, hit, coords.x, coords.y, coords.z, normal.z, material, entity }).toEqual({ 2, 1, 1.5, 2.0, 3.0, 1.0, 7, 42 })
+    expect(ann:run('return exports.eye:js()')).toBe('[2,true,[1.5,2,3],[0,0,1],7,42]')
+    ann:mock('GetShapeTestResultIncludingMaterial', function() return 1 end)
+    local pending, none, _, _, _, nobody = ann:run('return exports.eye:lua()')
+    expect({ pending, none, nobody }).toEqual({ 1, 0, 0 })
+end)`,
+      files,
+      ['ensure eye'],
+      { quickjs: await quickjsWasm() },
     )
     expect(outcomes(result)).toEqual([['mocks', 'passed']])
   })

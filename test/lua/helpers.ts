@@ -7,13 +7,18 @@ let compiled: Promise<WebAssembly.Module> | undefined
 
 let quickjsModule: Promise<QuickJSWASMModule> | undefined
 
-/** QuickJS, loaded once per test file. */
-export function quickjs(): Promise<QuickJSWASMModule> {
-  quickjsModule ??= WebAssembly.compile(
+/** The wasm of QuickJS, compiled, as runs of tests take it. */
+export function quickjsWasm(): Promise<WebAssembly.Module> {
+  return WebAssembly.compile(
     readFileSync(
       new URL('../../src/core/scripting/quickjs/emscripten-module.wasm', import.meta.url),
     ),
-  ).then(loadJavaScript)
+  )
+}
+
+/** QuickJS, loaded once per test file. */
+export function quickjs(): Promise<QuickJSWASMModule> {
+  quickjsModule ??= quickjsWasm().then(loadJavaScript)
   return quickjsModule
 }
 
