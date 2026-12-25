@@ -98,6 +98,8 @@ expect(player).never.toBeNil()
 
 `fiverunner.connect(identity)` connects a player, and returns it once its client started the resources of the server. If the server refuses the player, it returns `nil` and why.
 
+The client loads its scripts as FiveM's does as it joins: every resource is started, and `GetResourceState` says so, before the first script loads, then the scripts load one resource after the other, in the order the server started them. So a script that calls an export of a later resource as it loads fails with `No such export`, and `onClientResourceStart` of a resource is when its exports are there.
+
 ```lua
 local ann = fiverunner.connect({
     name = 'Ann',

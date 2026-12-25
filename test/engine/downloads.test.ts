@@ -62,6 +62,80 @@ describe('The resources of servers on clients', () => {
     expect(client.manager.getResource('never')).toBe(undefined)
   })
 
+  it('are all started before the first script of those a client joins with loads', async () => {
+    const { server, session } = await serverWithSession()
+    const exporting = (name: string, other: string) => ({
+      'fxmanifest.lua': manifest(`client_script 'client.lua'`),
+      'client.lua': `exports('name', function() return '${name}' end)
+local function ask(when) print(when, GetResourceState('${other}'), pcall(function() return exports.${other}:name() end)) end
+ask('loading')
+AddEventHandler('onResourceStart', function(name) print('onResourceStart', name) end)
+AddEventHandler('onClientResourceStart', function(name)
+    if name == '${other}' then ask('started') end
+end)`,
+    })
+    const a = server.add('a', exporting('a', 'b'))
+    a.start()
+    server.add('b', exporting('b', 'a')).start()
+    const client = await createProcess({ side: 'client' })
+    join(session, client.manager)
+    load(client)
+    expect(scripts(client)).toEqual([
+      '[script:a] loading\tstarted\tfalse\t@a/client.lua:2: No such export name in resource b',
+      '[script:b] loading\tstarted\ttrue\ta',
+    ])
+    client.manager.tick()
+    expect(scripts(client)).toEqual([
+      '[script:b] started\tstarted\ttrue\ta',
+      '[script:a] started\tstarted\ttrue\tb',
+    ])
+    // Clients that are there load the scripts of a resource as they start it.
+    a.stop()
+    a.start()
+    load(client)
+    expect(scripts(client)).toEqual([
+      '[script:a] loading\tstarted\ttrue\tb',
+      '[script:b] onResourceStart\ta',
+      '[script:a] onResourceStart\ta',
+    ])
+  })
+
+  it('get their frames as their scripts loaded', async () => {
+    const { server, session } = await serverWithSession()
+    for (const name of ['a', 'b']) {
+      server
+        .add(name, {
+          'fxmanifest.lua': manifest(
+            `client_script 'client.lua'`,
+            `ui_page 'page.html'`,
+            `file 'page.html'`,
+          ),
+          'client.lua': `print('${name}')`,
+          'page.html': '',
+        })
+        .start()
+    }
+    server
+      .add('page', {
+        'fxmanifest.lua': manifest(`ui_page 'page.html'`, `file 'page.html'`),
+        'page.html': '',
+      })
+      .start()
+    const client = await createProcess({ side: 'client' })
+    client.manager.nui!.onCreate.connect(({ resource }) => {
+      client.manager.trace('script:frame', `${resource}\n`)
+    })
+    join(session, client.manager)
+    load(client)
+    expect(scripts(client)).toEqual([
+      '[script:frame] page',
+      '[script:a] a',
+      '[script:frame] a',
+      '[script:b] b',
+      '[script:frame] b',
+    ])
+  })
+
   it('come after those started, from those that became no longer server_only', async () => {
     const { server, session } = await serverWithSession()
     const only = server.add('only', printing('only', `server_only 'yes'`))

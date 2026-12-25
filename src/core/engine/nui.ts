@@ -116,7 +116,7 @@ export class Nui {
   attach(resource: Resource): void {
     const ui: ResourceUi = { callbacks: new Map(), frame: undefined, dead: false, strict: false }
     this.#resources.set(resource, ui)
-    resource.onStart.connect(() => this.#create(resource, ui))
+    resource.onCreate.connect(() => this.#create(resource, ui))
     resource.onStop.connect(() => {
       ui.dead = true
       if (ui.frame !== undefined) {

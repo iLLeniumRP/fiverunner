@@ -284,6 +284,8 @@ export class ResourceManager {
   #left: { readonly joined: boolean } | undefined
   /** On servers, the names of the resources that clients get, in the order they started. */
   #startOrder: string[] = []
+  /** What loads the scripts of resources that started while a client joins, in order; see startJoining. */
+  #waitingScripts: (() => void)[] | undefined
   /** What the next tick runs last, as FiveM's main thread runs what its other threads give it. */
   readonly #queued: (() => void)[] = []
 
@@ -514,6 +516,34 @@ export class ResourceManager {
     }
     this.#resources.clear()
     this.#provides.clear()
+  }
+
+  /**
+   * Starts the resources of the server that a client joins with `start`, as
+   * FiveM's clients do: they start before the game has its network session,
+   * which their scripts wait for. So every resource is started, and
+   * GetResourceState says so, before the first script loads, then the
+   * scripts load one resource after the other, in the order they started,
+   * without a tick between them. The export of a resource is so not there
+   * for those before it until their first tick, which brings
+   * onClientResourceStart of them all, and no script gets the
+   * onResourceStart of any.
+   */
+  startJoining(start: () => void): void {
+    const waiting: (() => void)[] = []
+    this.#waitingScripts = waiting
+    try {
+      start()
+    } finally {
+      this.#waitingScripts = undefined
+    }
+    for (const load of waiting) load()
+  }
+
+  /** @internal Called by a resource that starts with what loads its scripts, which runs at once, or as startJoining says. */
+  whenScriptsLoad(load: () => void): void {
+    if (this.#waitingScripts === undefined) load()
+    else this.#waitingScripts.push(load)
   }
 
   /**

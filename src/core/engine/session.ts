@@ -758,7 +758,7 @@ export class Session {
    * do: at their next tick, all that the server gives clients, or the one
    * named `only`, which they name on the console, each in place of the
    * resource of its name or of one that provides it, which they start at
-   * the tick after.
+   * the tick after; see ResourceManager.startJoining for those of all.
    */
   #download(player: Player, only?: string): void {
     const { client } = player
@@ -794,7 +794,7 @@ export class Session {
         )
         return
       }
-      client.enqueue(() => {
+      const start = () => {
         for (const resource of added) {
           // The client may have removed it meanwhile, as it downloaded it again or reset its resources.
           if (client.getResource(resource.name, false) !== resource) continue
@@ -804,7 +804,9 @@ export class Session {
             `FiveM's client would stop with the error "Couldn't start resource ${resource.name}.", which FiveRunner does not emulate: it goes on.`,
           )
         }
-      })
+      }
+      // A client that has its network session loads the scripts of a resource as it starts it.
+      client.enqueue(() => (only === undefined ? client.startJoining(start) : start()))
     })
   }
 }

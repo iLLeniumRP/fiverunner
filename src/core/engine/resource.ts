@@ -85,6 +85,8 @@ export class Resource {
   readonly onBeforeStart = new Hook()
   /** Runs when the resource is starting, after onBeforeStart. A callback that returns false fails the start. */
   readonly onStart = new Hook()
+  /** Runs once the scripts of the started resource loaded, which is at once, but on clients that join; see ResourceManager.startJoining. */
+  readonly onCreate = new Hook()
   /** Runs when the resource stops. */
   readonly onStop = new Hook()
   /** The path of the resource's directory in the files of the process, normalized. */
@@ -364,12 +366,6 @@ export class Resource {
   }
 
   /**
-   * Creates the runtime and loads the scripts into it, as FiveM does for a
-   * resource with scripts that its Lua runtime handles: those with ".lua" in
-   * their name. On clients, it says when FiveM would give the scripts older
-   * natives than FiveRunner does.
-   */
-  /**
    * Whether the resource is the server's oxmysql, whose JavaScript
    * FiveRunner's own script of oxmysql takes the place of, on the server's
    * database: when the server has one.
@@ -378,6 +374,13 @@ export class Resource {
     return this.name === 'oxmysql' && this.manager.oxmysql !== undefined
   }
 
+  /**
+   * Creates the runtimes of the resource and loads its scripts into them,
+   * as FiveM does, once the manager lets it, if it has scripts that a
+   * runtime handles: Lua those with ".lua" in their name. On clients, it
+   * says when FiveM would give the scripts older natives than FiveRunner
+   * does.
+   */
   #createRuntime(): void {
     if (this.#runtime !== null) {
       this.manager.output.diagnose(
@@ -401,7 +404,22 @@ export class Resource {
     })
     const lua = scripts.some((path) => path.includes('.lua')) || emulated
     const javascript = scripts.some((path) => !path.includes('.lua'))
-    if (!lua && !javascript) return
+    if (!lua && !javascript) {
+      this.onCreate.run()
+      return
+    }
+    this.manager.whenScriptsLoad(() => {
+      // The resource may have stopped while its scripts waited.
+      if (this.#state !== 'starting' && this.#state !== 'started') return
+      this.#loadScripts(scripts, { lua, javascript, emulated })
+      this.onCreate.run()
+    })
+  }
+
+  #loadScripts(
+    scripts: readonly string[],
+    { lua, javascript, emulated }: { lua: boolean; javascript: boolean; emulated: boolean },
+  ): void {
     this.manager.trace('citizen-scripting-core', `Creating script environments for ${this.name}\n`)
     if (lua && this.manager.side === 'client') {
       const natives = clientNativesFile(this.metadata)
@@ -414,7 +432,9 @@ export class Resource {
     }
     if (lua) this.#runtime = this.enter(() => ScriptRuntime.create(this.manager.lua, this.#host()))
     if (javascript) {
-      this.#javascript = this.enter(() => JavaScriptRuntime.create(quickjs!, this.#host()))
+      this.#javascript = this.enter(() =>
+        JavaScriptRuntime.create(this.manager.javascript!, this.#host()),
+      )
     }
     this.manager.addRuntime(this)
     const runtimes = this.runtimes
