@@ -214,8 +214,8 @@ describe('Statements', () => {
     expect(() => parseStatement('CALL proc()')).toThrow(
       "FiveRunner's database does not support stored procedures yet",
     )
-    expect(() => parseStatement('SELECT ROW_NUMBER() OVER ()')).toThrow(
-      "FiveRunner's database does not support window functions yet",
+    expect(() => parseStatement('SELECT LAG(a) OVER () FROM t')).toThrow(
+      "FiveRunner's database does not support LAG as a window function yet",
     )
   })
 })

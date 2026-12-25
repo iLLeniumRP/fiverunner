@@ -186,10 +186,24 @@ const LOCK_FREE: ReadonlySet<Statement['kind']> = new Set([
   'showWarnings',
 ])
 
+/** The statements that parsed last, by their SQL: scripts run the same few over and over. */
+const parsedStatements = new Map<string, Statement>()
+
+/** Reads a statement, which no one changes once it is read. */
+function parsedStatement(sql: string): Statement {
+  let statement = parsedStatements.get(sql)
+  if (statement === undefined) {
+    statement = parseStatement(sql)
+    if (parsedStatements.size >= 1000) parsedStatements.clear()
+    parsedStatements.set(sql, statement)
+  }
+  return statement
+}
+
 /** Whether `sql` locks nothing, or fails to parse, so that it waits for no transaction of another connection. */
 export function locksNothing(sql: string): boolean {
   try {
-    return LOCK_FREE.has(parseStatement(sql).kind)
+    return LOCK_FREE.has(parsedStatement(sql).kind)
   } catch {
     return true
   }
@@ -509,7 +523,7 @@ export class Connection implements SqliteAccess {
     let statement: Statement | undefined = parsed
     database.foreignKeys(this.foreignKeyChecks)
     try {
-      statement ??= parseStatement(sql)
+      statement ??= parsedStatement(sql)
       const owner = database.transactionOwner
       // COMMIT and ROLLBACK outside of a transaction do nothing, as MariaDB's: a statement that changed a
       // table committed this connection's transaction, and another connection may have opened one since.

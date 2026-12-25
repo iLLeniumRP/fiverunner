@@ -615,6 +615,36 @@ describe('Queries', () => {
     expect(rows(db, 'SELECT s.total FROM (SELECT SUM(a) AS total FROM big) AS s')).toEqual([['5']])
   })
 
+  it('number and rank rows in windows, also to update them by', async () => {
+    const db = await connection(
+      'CREATE TABLE t (a INT, b VARCHAR(5), k INT NOT NULL DEFAULT 0)',
+      "INSERT INTO t (a, b) VALUES (1, 'z'), (1, 'X'), (2, 'y'), (1, 'x')",
+    )
+    expect(
+      rows(
+        db,
+        'SELECT b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b DESC, k) + 1 AS n, RANK() OVER (ORDER BY b) AS r, DENSE_RANK() OVER (ORDER BY b) AS d FROM t WHERE a = 1 ORDER BY r, n',
+      ).map(([b, ...rest]) => [String(b).toLowerCase(), ...rest]),
+    ).toEqual([
+      ['x', 3, 1, 1],
+      ['x', 4, 1, 1],
+      ['z', 2, 3, 2],
+    ])
+    ok(
+      db,
+      "UPDATE t p JOIN (SELECT a, b, 1 + ROW_NUMBER() OVER (PARTITION BY a ORDER BY b DESC) AS n FROM t) numbered ON numbered.a = p.a AND numbered.b = p.b SET p.k = numbered.n WHERE p.k = 0 AND p.b IN ('y', 'z')",
+    )
+    expect(rows(db, 'SELECT a, k FROM t ORDER BY a, k')).toEqual([
+      [1, 0],
+      [1, 0],
+      [1, 2],
+      [2, 2],
+    ])
+    expect(() => db.query('SELECT a FROM t WHERE ROW_NUMBER() OVER (ORDER BY a) = 1')).toThrow(
+      'Window function is allowed only in SELECT list and ORDER BY clause',
+    )
+  })
+
   it('give string and ENUM defaults to the columns INSERT leaves out, also with no string of its own', async () => {
     const db = await connection(
       "CREATE TABLE t (a INT, b VARCHAR(5) NOT NULL DEFAULT 'x', c ENUM('owner', 'member') NOT NULL DEFAULT 'member')",

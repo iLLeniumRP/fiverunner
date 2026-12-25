@@ -129,6 +129,31 @@ export function compileCall(
 
   if (UNSUPPORTED.has(name)) throw unsupported(`the function ${name}`)
 
+  if (expr.over !== undefined) {
+    if (!scope.aggregates)
+      throw new SqlError(
+        4015,
+        'HY000',
+        'Window function is allowed only in SELECT list and ORDER BY clause',
+      )
+    const { partitionBy = [], orderBy = [] } = expr.over
+    const term = (item: Expression) => {
+      const compiled = compile(item)
+      return comparesWithoutCase(compiled.type) && compiled.column === undefined
+        ? `${compiled.sql} COLLATE fr_ci`
+        : compiled.sql
+    }
+    const window = [
+      ...(partitionBy.length === 0 ? [] : [`PARTITION BY ${partitionBy.map(term).join(', ')}`]),
+      ...(orderBy.length === 0
+        ? []
+        : [
+            `ORDER BY ${orderBy.map((item) => `${term(item.expr)}${item.descending ? ' DESC' : ''}`).join(', ')}`,
+          ]),
+    ]
+    return { sql: `${name}() OVER (${window.join(' ')})`, type: integerType(21) }
+  }
+
   // Aggregates
   const AGGREGATES = [
     'COUNT',

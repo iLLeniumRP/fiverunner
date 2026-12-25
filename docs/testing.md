@@ -27,6 +27,14 @@ To run only some of them, give their paths, or the directories they are in:
 npx fiverunner test tests/bank.test.lua tests/players
 ```
 
+`-t <text>`, or `--test <text>`, runs only the tests whose full name has the text in it, as reports write it, such as `bank > deposits`, and skips the others, which start no servers:
+
+```bash
+npx fiverunner test tests/bank.test.lua -t "bank > deposits"
+```
+
+FiveRunner compiles each script of JavaScript once and keeps its bytecode in `fiverunner-scripts` in the directory for temporary files, or in the directory that `FIVERUNNER_CACHE` names, for the next runs. A script that changes is compiled anew, and what ran longest ago goes once the directory holds 4 GB.
+
 ## Writing tests
 
 ```lua

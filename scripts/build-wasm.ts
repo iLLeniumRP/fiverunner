@@ -150,8 +150,13 @@ async function buildQuickJS(): Promise<void> {
     `-ffile-prefix-map=${em.sdk}=/emsdk`,
   ]
   const sources = [
-    ...['quickjs', 'dtoa', 'libregexp', 'libunicode', 'cutils', 'quickjs-libc'].map((name) => ({
-      file: `${quickjs}/${name}.c`,
+    ...[
+      'native/quickjs-engine.c',
+      ...['dtoa', 'libregexp', 'libunicode', 'cutils', 'quickjs-libc'].map(
+        (name) => `${quickjs}/${name}.c`,
+      ),
+    ].map((file) => ({
+      file,
       // Emscripten no longer defines EMSCRIPTEN, which QuickJS configures itself by.
       flags: [
         '-w',

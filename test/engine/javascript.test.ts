@@ -323,6 +323,48 @@ try { exports.lua.missing() } catch (error) { console.log(error.message) }`,
     ])
   })
 
+  it('pack values as msgpack-lite packs them for FiveM, and unpack them', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `const hex = (value) => Buffer.from(msgpack_pack(value)).toString('hex')
+console.log([null, undefined, true, false, 0, 127, 128, -32, -33, 2 ** 31, 1.5, 10n].map(hex).join(' '))
+console.log(hex('h\u00e9 \u{1f600} \\ud800'), hex([]), hex({ b: 1, a: [2] }), hex(new Uint8Array([1, 2]).subarray(1)))
+console.log(hex({ __ext: 41, __pack: () => '7' }), hex(new Map([[1, 2]])), hex('x'.repeat(40)).slice(0, 6))
+const unpack = (...bytes) => msgpack_unpack(new Uint8Array(bytes))
+console.log(unpack(0x82, 0xa1, 0x61, 0xcd, 1, 0, 1, 0xd1, 0xff, 0xfe), unpack(0xcf, 0, 0, 1, 0, 0, 0, 0, 0))
+console.log(unpack(0xca, 0x3f, 0x80, 0, 0), unpack(0xd3, ...Array(8).fill(255)), unpack(0xc7, 1, 99, 0))
+console.log([...unpack(0xa3, 0x80, 0xc3, 0xa9)].map((char) => char.codePointAt(0).toString(16)).join(' '))
+console.log(Buffer.isBuffer(unpack(0xc4, 1, 5)), unpack(0xc4, 1, 5)[0])
+for (const bytes of [[0xc1], [0x92, 1], [0xa5, 0x61], [0xcd, 1]]) {
+  try { unpack(...bytes); console.log('no error') } catch (error) { console.log(error.name, error.message) }
+}
+const loop = []
+loop.push(loop)
+try { msgpack_pack(loop) } catch (error) { console.log(error.message) }
+try { msgpack_pack({ get a() { throw new Error('getter') } }) } catch (error) { console.log(error.message) }`,
+      ),
+    ).toEqual([
+      'c0 c0 c3 c2 00 7f d200000080 e0 d2ffffffdf cb41e0000000000000 cb3ff8000000000000 0a',
+      'ac68c3a920f09f988020eda080 90 82a16201a1619102 c40102',
+      'c7012937 80 d92878',
+      '{',
+      '  "1": -2,',
+      '  "a": 256',
+      '} 1099511627776',
+      '1 -1 {}',
+      '80 e9',
+      'true 5',
+      'Error Invalid msgpack type: 0xc1',
+      'RangeError out of bound',
+      'RangeError invalid code point',
+      'RangeError out of bound',
+      'stack overflow',
+      'getter',
+    ])
+  })
+
   it('that are async give Lua what they resolve to', async () => {
     const server = await createProcess()
     server
@@ -364,6 +406,59 @@ console.log(GlobalState.fromLua, GlobalState.missing)`,
     expect(server.take().filter((line) => line.startsWith('[script:'))).toEqual([
       '[script:lua] js',
       '[script:js] lua null',
+    ])
+  })
+
+  it('take the bytes of typed arrays, as ox_lib sets them', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `for (const value of [0, 'text']) {
+  const packed = msgpack_pack(value)
+  SetStateBagValue('global', 'packed', packed, packed.length, true)
+  console.log(GlobalState.packed)
+}
+const padded = new Uint8Array([9, 7, 9])
+SetStateBagValue('global', 'packed', padded.subarray(1, 2), 1, true)
+console.log(GlobalState.packed)`,
+      ),
+    ).toEqual(['0', 'text', '7'])
+  })
+})
+
+describe('Natives of JavaScript', () => {
+  it('stay what global variables of their names are, which FiveM has natives as', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `var GetConvar = globalThis.GetConvar || (() => 'fallback')
+var GetConvarInt
+var Missing = globalThis.Missing || (() => 'fallback')
+function GetHashKey() { return 'own' }
+console.log(GetConvar('missing', 'native'), GetConvarInt('missing', 3), Missing(), GetHashKey('a'))`,
+      ),
+    ).toEqual(['native 3 fallback own'])
+  })
+
+  it('take objects whose getters call natives, arrays, and texts that end at NUL', async () => {
+    const server = await createProcess()
+    expect(
+      run(
+        server,
+        `on('told', (...values) => console.log(JSON.stringify(values)))
+emit('told', { get resource() { return GetCurrentResourceName() }, list: [1, -0.5, null], 'ü': true }, 2)
+SetConvar('text', 'be' + String.fromCharCode(0) + 'hind')
+console.log(GetConvar('text', ''), GetConvarInt('missing', 3), GetConvar('missing', 'ü€😀'))
+console.log(GetConvar('missing', ['a', 'b']))
+console.log(JSON.stringify(GetEntityCoords(12345)))`,
+      ),
+    ).toEqual([
+      '[{"resource":"js","list":[1,-0.5,null],"ü":true},2]',
+      'be 3 ü€😀',
+      'a,b',
+      '[0,0,0]',
     ])
   })
 })

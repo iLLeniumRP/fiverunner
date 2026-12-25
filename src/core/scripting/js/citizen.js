@@ -22,50 +22,11 @@
 
   const server = host.server
 
-  /* Text. QuickJS has no TextEncoder or TextDecoder. */
+  /* Text. QuickJS has no TextEncoder or TextDecoder: native/quickjs.c has the codecs. */
 
-  function encodeText(text) {
-    const bytes = []
-    for (const char of text) {
-      const code = char.codePointAt(0)
-      if (code < 0x80) bytes.push(code)
-      else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63))
-      else if (code < 0x10000) {
-        bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63))
-      } else {
-        bytes.push(
-          0xf0 | (code >> 18),
-          0x80 | ((code >> 12) & 63),
-          0x80 | ((code >> 6) & 63),
-          0x80 | (code & 63),
-        )
-      }
-    }
-    return new Uint8Array(bytes)
-  }
-
-  function decodeText(bytes, start = 0, end = bytes.length) {
-    let text = ''
-    let run = []
-    for (let i = start; i < end;) {
-      const byte = bytes[i++]
-      let code = byte
-      if (byte >= 0xf0) {
-        code = ((byte & 7) << 18) | ((bytes[i] & 63) << 12)
-        code |= ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)
-        i += 3
-      } else if (byte >= 0xe0) {
-        code = ((byte & 15) << 12) | ((bytes[i] & 63) << 6) | (bytes[i + 1] & 63)
-        i += 2
-      } else if (byte >= 0xc0) code = ((byte & 31) << 6) | (bytes[i++] & 63)
-      run.push(code)
-      if (run.length >= 4096) {
-        text += String.fromCodePoint(...run)
-        run = []
-      }
-    }
-    return text + String.fromCodePoint(...run)
-  }
+  const { codec } = host
+  const encodeText = (text) => new Uint8Array(codec.encodeText(text))
+  const { decodeText } = codec
 
   global.TextEncoder = class TextEncoder {
     encoding = 'utf-8'
@@ -230,20 +191,22 @@
     const found = host.native(name)
     if (found === null) return undefined
     const [id, kinds, unpacksResult] = found
-    const convert = kinds.includes('f') || kinds.includes('o')
-    return function (...args) {
-      if (convert) {
-        for (let i = 0; i < kinds.length; i++) {
-          if (kinds[i] === 'f' && typeof args[i] === 'function') {
-            args[i] = Citizen.makeRefFunction(args[i])
-          } else if (kinds[i] === 'o') {
-            args[i] = args[i] instanceof ArrayBuffer ? args[i] : pack(args[i]).buffer
-          }
-        }
-      }
-      const result = host.invoke(id, ...args)
-      return unpacksResult ? unpack(result) : result
+    const bits = (kind) => {
+      let set = 0
+      for (let i = 0; i < kinds.length; i++) if (kinds[i] === kind) set |= 1 << i
+      return set
     }
+    const invoke = (...args) => host.invoke(id, ...args)
+    return codec.native(
+      id,
+      bits('f'),
+      bits('o'),
+      unpacksResult,
+      referenceOf,
+      binaryOf,
+      extend,
+      invoke,
+    )
   }
 
   const prototype = Object.getPrototypeOf(global)
@@ -268,154 +231,13 @@
 
   function unpack(data) {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
-    if (bytes.length === 0) return undefined
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    let at = 0
-    const array = (length) => {
-      const items = new Array(length)
-      for (let i = 0; i < length; i++) items[i] = read()
-      return items
-    }
-    const map = (length) => {
-      const object = {}
-      for (let i = 0; i < length; i++) {
-        const key = read()
-        object[key] = read()
-      }
-      return object
-    }
-    const text = (length) => {
-      const value = decodeText(bytes, at, at + length)
-      at += length
-      return value
-    }
-    const binary = (length) => {
-      const value = bytes.slice(at, at + length)
-      at += length
-      return global.Buffer === undefined ? value.buffer : global.Buffer.from(value.buffer)
-    }
-    const ext = (length) => {
-      const type = bytes[at++]
-      const body = bytes.subarray(at, at + length)
-      at += length
-      return unpackExt(type, body)
-    }
-    const big = (value) =>
-      value >= -9007199254740991n && value <= 9007199254740991n ? Number(value) : Number(value)
-    function read() {
-      const byte = bytes[at++]
-      if (byte < 0x80) return byte
-      if (byte < 0x90) return map(byte & 15)
-      if (byte < 0xa0) return array(byte & 15)
-      if (byte < 0xc0) return text(byte & 31)
-      if (byte >= 0xe0) return byte - 256
-      let value
-      switch (byte) {
-        case 0xc0:
-          return null
-        case 0xc2:
-          return false
-        case 0xc3:
-          return true
-        case 0xc4:
-          return binary(bytes[at++])
-        case 0xc5:
-          value = view.getUint16(at)
-          at += 2
-          return binary(value)
-        case 0xc6:
-          value = view.getUint32(at)
-          at += 4
-          return binary(value)
-        case 0xc7:
-          return ext(bytes[at++])
-        case 0xc8:
-          value = view.getUint16(at)
-          at += 2
-          return ext(value)
-        case 0xc9:
-          value = view.getUint32(at)
-          at += 4
-          return ext(value)
-        case 0xca:
-          value = view.getFloat32(at)
-          at += 4
-          return value
-        case 0xcb:
-          value = view.getFloat64(at)
-          at += 8
-          return value
-        case 0xcc:
-          return bytes[at++]
-        case 0xcd:
-          value = view.getUint16(at)
-          at += 2
-          return value
-        case 0xce:
-          value = view.getUint32(at)
-          at += 4
-          return value
-        case 0xcf:
-          value = big(view.getBigUint64(at))
-          at += 8
-          return value
-        case 0xd0:
-          value = view.getInt8(at)
-          at += 1
-          return value
-        case 0xd1:
-          value = view.getInt16(at)
-          at += 2
-          return value
-        case 0xd2:
-          value = view.getInt32(at)
-          at += 4
-          return value
-        case 0xd3:
-          value = big(view.getBigInt64(at))
-          at += 8
-          return value
-        case 0xd4:
-          return ext(1)
-        case 0xd5:
-          return ext(2)
-        case 0xd6:
-          return ext(4)
-        case 0xd7:
-          return ext(8)
-        case 0xd8:
-          return ext(16)
-        case 0xd9:
-          return text(bytes[at++])
-        case 0xda:
-          value = view.getUint16(at)
-          at += 2
-          return text(value)
-        case 0xdb:
-          value = view.getUint32(at)
-          at += 4
-          return text(value)
-        case 0xdc:
-          value = view.getUint16(at)
-          at += 2
-          return array(value)
-        case 0xdd:
-          value = view.getUint32(at)
-          at += 4
-          return array(value)
-        case 0xde:
-          value = view.getUint16(at)
-          at += 2
-          return map(value)
-        case 0xdf:
-          value = view.getUint32(at)
-          at += 4
-          return map(value)
-        default:
-          throw new Error(`Invalid msgpack type: 0x${byte.toString(16)}`)
-      }
-    }
-    return read()
+    return bytes.length === 0 ? undefined : codec.unpack(bytes, extend)
+  }
+
+  /** The value of an extension of `type`, or of binary data, which has none, in a buffer of its own. */
+  function extend(type, buffer) {
+    if (type !== undefined) return unpackExt(type, new Uint8Array(buffer))
+    return global.Buffer === undefined ? buffer : global.Buffer.from(buffer)
   }
 
   /** The value of an extension, of those that FiveM's runtimes pack. */
@@ -442,126 +264,17 @@
     }
   }
 
-  class Writer {
-    bytes = new Uint8Array(256)
-    view = new DataView(this.bytes.buffer)
-    at = 0
-
-    reserve(size) {
-      if (this.at + size <= this.bytes.length) return
-      let length = this.bytes.length * 2
-      while (length < this.at + size) length *= 2
-      const bytes = new Uint8Array(length)
-      bytes.set(this.bytes.subarray(0, this.at))
-      this.bytes = bytes
-      this.view = new DataView(bytes.buffer)
-    }
-
-    byte(value) {
-      this.reserve(1)
-      this.bytes[this.at++] = value
-    }
-
-    raw(bytes) {
-      this.reserve(bytes.length)
-      this.bytes.set(bytes, this.at)
-      this.at += bytes.length
-    }
-
-    /** A header with a size, of the smallest of the forms that are given. */
-    sized(size, small, medium, large) {
-      if (size < 0x100 && small !== undefined) {
-        this.byte(small)
-        this.byte(size)
-      } else if (size < 0x10000) {
-        this.reserve(3)
-        this.byte(medium)
-        this.view.setUint16(this.at, size)
-        this.at += 2
-      } else {
-        this.reserve(5)
-        this.byte(large)
-        this.view.setUint32(this.at, size)
-        this.at += 4
-      }
-    }
-
-    number(value) {
-      if ((value | 0) !== value) {
-        this.reserve(9)
-        this.byte(0xcb)
-        this.view.setFloat64(this.at, value)
-        this.at += 8
-      } else if (value >= 0 && value < 0x80) this.byte(value)
-      else if (value < 0 && value >= -32) this.byte(value + 256)
-      else {
-        this.reserve(5)
-        this.byte(0xd2)
-        this.view.setInt32(this.at, value)
-        this.at += 4
-      }
-    }
-
-    text(value) {
-      const bytes = encodeText(value)
-      if (bytes.length < 32) this.byte(0xa0 | bytes.length)
-      else this.sized(bytes.length, 0xd9, 0xda, 0xdb)
-      this.raw(bytes)
-    }
-
-    ext(type, body) {
-      this.sized(body.length, 0xc7, 0xc8, 0xc9)
-      this.byte(type)
-      this.raw(body)
-    }
-
-    value(value) {
-      if (value === null || value === undefined) return this.byte(0xc0)
-      switch (typeof value) {
-        case 'boolean':
-          return this.byte(value ? 0xc3 : 0xc2)
-        case 'number':
-          return this.number(value)
-        case 'bigint':
-          return this.number(Number(value))
-        case 'string':
-          return this.text(value)
-        case 'function':
-          return this.ext(EXT_FUNCREF, encodeText(Citizen.makeRefFunction(value)))
-        default:
-          break
-      }
-      if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-        const bytes =
-          value instanceof ArrayBuffer
-            ? new Uint8Array(value)
-            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-        this.sized(bytes.length, 0xc4, 0xc5, 0xc6)
-        return this.raw(bytes)
-      }
-      if (Array.isArray(value)) {
-        if (value.length < 16) this.byte(0x90 | value.length)
-        else this.sized(value.length, undefined, 0xdc, 0xdd)
-        for (let i = 0; i < value.length; i++) this.value(value[i])
-        return undefined
-      }
-      if (typeof value.__pack === 'function')
-        return this.ext(value.__ext, encodeText(value.__pack()))
-      const keys = Object.keys(value)
-      if (keys.length < 16) this.byte(0x80 | keys.length)
-      else this.sized(keys.length, undefined, 0xde, 0xdf)
-      for (const key of keys) {
-        this.text(key)
-        this.value(value[key])
-      }
-      return undefined
-    }
+  /** The bytes of a buffer or of a view of one, which msgpack packs as binary data, or undefined for other values. */
+  function binaryOf(value) {
+    if (value instanceof ArrayBuffer) return value
+    if (!ArrayBuffer.isView(value)) return undefined
+    return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
   }
 
+  const referenceOf = (fn) => Citizen.makeRefFunction(fn)
+
   function pack(value) {
-    const writer = new Writer()
-    writer.value(value)
-    return writer.bytes.slice(0, writer.at)
+    return new Uint8Array(codec.pack(value, referenceOf, binaryOf))
   }
 
   global.msgpack_pack = pack
@@ -575,7 +288,7 @@
     getTimeZone: () => 'UTC',
     makeRefFunction,
     getRefFunction: (fn) => (typeof fn === 'function' ? makeRefFunction(fn) : null),
-    canonicalizeRef: host.canonicalizeRef,
+    canonicalizeRef,
     invokeFunctionReference: host.invokeFunctionReference,
     makeFunctionReference: (ref) => (args) => host.invokeFunctionReference(ref, args.buffer),
   }
@@ -589,7 +302,12 @@
   function makeRefFunction(fn) {
     const index = nextReference++
     references.set(index, { fn, holders: 0 })
-    return host.canonicalizeRef(index)
+    return canonicalizeRef(index)
+  }
+
+  /** How other runtimes name the reference at `index` of this one. */
+  function canonicalizeRef(index) {
+    return host.references + index
   }
 
   /** A function that calls the function of a reference of another runtime. */

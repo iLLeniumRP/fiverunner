@@ -23,6 +23,8 @@ export interface CliHost {
   readonly sqlite: () => Promise<WebAssembly.Module>
   /** Compiles quickjs.wasm, which runs the JavaScript of resources. */
   readonly quickjs?: () => Promise<WebAssembly.Module>
+  /** Frees the memory that nothing holds, such as that of the servers of tests that ended. */
+  readonly collect?: () => void
   /** Reads the bytes of cfxlua.wasm, which the dev UI gets. */
   readonly wasm: () => Uint8Array
   /** The directory of the built dev UI. */

@@ -560,6 +560,8 @@ end)
       // The statements that need the tables of a file that comes after run again once it ran.
       'sql/install.sql': "INSERT INTO items VALUES ('water');\n\nNOPE;",
       'sql/tables.sql': 'CREATE TABLE items (name VARCHAR(10));',
+      // Migrations are up to the resource, which would apply them a second time.
+      'sql/migrations/0001_items.sql': "INSERT INTO items VALUES ('twice');",
     })
     // So do those of categories, as ESX keeps the SQL that installs it.
     proc.manager.files.makeDirectory('resources/[SQL]')

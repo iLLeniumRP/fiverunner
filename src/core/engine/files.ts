@@ -36,6 +36,13 @@ export interface FileSystem {
    */
   write(path: string, data: Uint8Array): boolean
   /**
+   * What gives the bytes that the file at `path` has now, whatever is written to it after, or
+   * undefined if there is no file there. It reads them from their source once they are needed.
+   */
+  keep(path: string): (() => Uint8Array) | undefined
+  /** Writes a file as write does, whose bytes `data` gives once they are first needed, and which stay as they are. */
+  lend(path: string, data: () => Uint8Array): boolean
+  /**
    * Writes `data` into the file at `path` from byte `offset`, past its end
    * if need be, with zeros between, and returns whether there was a file.
    */
@@ -208,6 +215,23 @@ export class MemoryFileSystem implements FileSystem {
     return true
   }
 
+  keep(path: string): (() => Uint8Array) | undefined {
+    if (this.#entry(path) !== false) return undefined
+    const unread = this.#unread.get(path)
+    if (unread !== undefined) return () => unread.source.read(unread.path)
+    const bytes = this.read(path)!
+    return () => bytes
+  }
+
+  lend(path: string, data: () => Uint8Array): boolean {
+    const directory = this.#directory(parentOf(path))
+    if (directory === undefined || this.#entry(path) === true) return false
+    directory.set(nameOf(path), false)
+    this.#files.delete(path)
+    this.#unread.set(path, { source: { list: () => [], read: data }, path: '' })
+    return true
+  }
+
   writeAt(path: string, offset: number, data: Uint8Array): boolean {
     const file = this.#file(path)
     if (file === undefined) return false
@@ -327,13 +351,20 @@ function resizeFile(file: StoredFile, length: number): void {
   file.length = length
 }
 
+/** What a file has: its text, its bytes, or what gives its bytes once they are needed. */
+export type FileData = string | Uint8Array | (() => Uint8Array)
+
 /**
  * Adds a file at `path` to `files`, in the directories that its path
  * names, creating those that are not there.
  */
-export function addFile(files: FileSystem, path: string, data: string | Uint8Array): void {
+export function addFile(files: FileSystem, path: string, data: FileData): void {
   files.makeDirectory(parentOf(path))
-  if (!files.write(path, typeof data === 'string' ? encoder.encode(data) : data)) {
+  const added =
+    typeof data === 'function'
+      ? files.lend(path, data)
+      : files.write(path, typeof data === 'string' ? encoder.encode(data) : data)
+  if (!added) {
     throw new Error(`There is a directory at ${path}`)
   }
 }

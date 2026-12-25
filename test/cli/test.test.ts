@@ -98,6 +98,24 @@ function bank(tests: Record<string, string>): string {
 }
 
 describe('fiverunner test', () => {
+  it('runs only the tests whose full name has the text of --test in it', async () => {
+    const directory = bank({
+      'tests/bank.test.lua': `describe('bank', function()
+    it('fails', function() error('no') end)
+    it('deposits', function() expect(exports.bank:balance()).toBe(500) end)
+end)
+it('deposits', function() error('no') end)`,
+    })
+    const { code, stdout } = await test(directory, ['--test', 'bank > dep'])
+    expect(stdout).toContain('tests/bank.test.lua (3 tests, 2 skipped)')
+    expect(code).toBe(0)
+    expect((await test(directory, ['tests', '-t', 'deposits'])).stdout).toContain('Tests: 1 failed')
+    expect(await test(directory, ['-t', 'withdraws'])).toMatchObject({
+      code: 1,
+      stderr: 'fiverunner: no test has "withdraws" in its full name\n',
+    })
+  })
+
   it('runs the tests of a resource, and reports what failed', async () => {
     const directory = bank({
       'tests/bank.test.lua': `describe('bank', function()

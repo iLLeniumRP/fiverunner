@@ -117,6 +117,10 @@ export interface RunOptions {
   /** sqlite3.wasm, compiled, which gives each test a database of its own for oxmysql. None by default. */
   readonly sqlite?: WebAssembly.Module
   readonly project: Project
+  /** Runs only the tests whose full name, as fullName gives it, has this text in it. */
+  readonly named?: string
+  /** Called before a test starts a server anew, for the host to free those of the tests that ended. */
+  readonly collect?: () => void
   /** Called with each test as it ends, or as it is skipped. */
   readonly onResult?: (result: TestResult) => void
   /** What counts the lines of Lua that the tests run, if anything does, which takes time. */
@@ -164,33 +168,55 @@ export async function runFile(file: TestFile, options: RunOptions): Promise<File
   if (!file.path.endsWith('.test.lua')) {
     throw new Error(`The paths of test files end in .test.lua, as ${file.path} does not`)
   }
-  const world = await World.create(options, file, undefined)
-  await world.run(DEFAULT_TIMEOUT, () => world.loaded !== undefined)
-  const { loaded } = world
-  const output = world.loadOutput ?? world.output.lines
+  let first: World | undefined = await World.create(options, file, undefined)
+  const { loaded, output, crash } = await load(first)
   if (loaded === undefined) {
     const message = `the test file did not load within ${DEFAULT_TIMEOUT} ms`
-    return { path: file.path, tests: [], failure: world.crash ?? failure(message), output }
+    return { path: file.path, tests: [], failure: crash ?? failure(message), output }
   }
   if (loaded.failure !== undefined) {
     return { path: file.path, tests: [], failure: loaded.failure, output }
   }
   const results: TestResult[] = []
   for (const [index, test] of loaded.tests.entries()) {
-    const result = !runs(loaded, test)
-      ? { names: test.names, status: 'skipped' as const, failures: [], duration: 0, output: [] }
-      : await runTest(
-          index + 1 === world.test ? world : await World.create(options, file, index + 1),
-          test,
-        )
+    let result: TestResult
+    if (!runs(loaded, test, options.named)) {
+      result = { names: test.names, status: 'skipped', failures: [], duration: 0, output: [] }
+    } else if (index + 1 === first?.test) {
+      const running = runTest(first, test)
+      // The servers of tests that ended take hundreds of megabytes, so nothing here holds them.
+      first = undefined
+      result = await running
+    } else {
+      options.collect?.()
+      result = await runTest(await World.create(options, file, index + 1), test)
+    }
     options.onResult?.(result)
     results.push(result)
   }
   return { path: file.path, tests: results, output }
 }
 
-/** Whether `test` of the file that `loaded` collected runs: it is not skipped, and, if tests are marked with only, it is. */
-function runs(loaded: Loaded, test: Collected): boolean {
+/** Has `world`, the first server of a file, load its tests, and gives them, if they loaded, with what it printed. */
+async function load(
+  world: World,
+): Promise<Pick<World, 'loaded' | 'crash'> & { output: readonly OutputLine[] }> {
+  await world.run(DEFAULT_TIMEOUT, () => world.loaded !== undefined)
+  const { loaded, crash } = world
+  return { loaded, crash, output: world.loadOutput ?? world.output.lines }
+}
+
+/** The names of the describes that a test is in and its own, as reports write them. */
+export function fullName(names: readonly string[]): string {
+  return names.join(' > ')
+}
+
+/**
+ * Whether `test` of the file that `loaded` collected runs: it is not skipped, and, if tests are
+ * marked with only, it is, and its full name has `named` in it, if that is given.
+ */
+function runs(loaded: Loaded, test: Collected, named: string | undefined): boolean {
+  if (named !== undefined && !fullName(test.names).includes(named)) return false
   const only = loaded.tests.some(({ mode }) => mode === 'only')
   return test.mode !== 'skip' && (!only || test.mode === 'only')
 }
@@ -437,7 +463,9 @@ class World {
         this.loaded = loaded
         this.loadOutput = this.output.lines
         const index =
-          loaded.failure === undefined ? loaded.tests.findIndex((t) => runs(loaded, t)) : -1
+          loaded.failure === undefined
+            ? loaded.tests.findIndex((t) => runs(loaded, t, this.#options.named))
+            : -1
         if (index >= 0) this.test = index + 1
         return pack(this.test ?? null)
       }

@@ -1,6 +1,12 @@
 import { join, relative, sep } from 'node:path'
 
-import type { Failure, FileResult, OutputLine, TestResult } from '../runner/index.ts'
+import {
+  fullName,
+  type Failure,
+  type FileResult,
+  type OutputLine,
+  type TestResult,
+} from '../runner/index.ts'
 
 /** Where a reporter writes, and how. */
 export interface ReportHost {
@@ -45,7 +51,7 @@ export class Reporter {
     const counted = failure === undefined ? `(${countTests(tests)})` : '(did not load)'
     this.#write(`${this.#mark(status)} ${path} ${this.#dim(counted)}\n`)
     for (const test of tests.filter(({ status }) => status === 'failed')) {
-      this.#write(`   ${this.#mark('failed')} ${test.names.join(' > ')}\n`)
+      this.#write(`   ${this.#mark('failed')} ${fullName(test.names)}\n`)
     }
     if (failure !== undefined) this.#fail(path, undefined, failure, result.output)
     for (const test of tests) {
@@ -69,7 +75,7 @@ export class Reporter {
     failure: Failure,
     output: readonly OutputLine[],
   ) {
-    const title = test === undefined ? path : `${path} > ${test.names.join(' > ')}`
+    const title = test === undefined ? path : `${path} > ${fullName(test.names)}`
     const message = failure.message.replaceAll(`@fiverunner/${path}`, path)
     const line = failure.frames[0]?.line ?? lineIn(failure.message, path)
     const lines = [this.#red(`Failed: ${title}`), `  ${message.replaceAll('\n', '\n  ')}`]

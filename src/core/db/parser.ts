@@ -1648,6 +1648,7 @@ export class Parser {
       node: Omit<Extract<ExpressionNode, { kind: 'call' }>, 'kind' | 'name'>,
     ): Expression => {
       this.expectOp(')')
+      if (this.isWord('OVER')) throw unsupported(`${name} as a window function`)
       return { kind: 'call', name, ...node, start, end: this.last }
     }
     switch (name) {
@@ -1803,6 +1804,25 @@ export class Parser {
         if (this.acceptWord('USING')) this.nameOrString()
         return done({ args })
       }
+      case 'ROW_NUMBER':
+      case 'RANK':
+      case 'DENSE_RANK': {
+        this.expectOp(')')
+        this.expectWord('OVER')
+        if (!this.isOp('(')) throw unsupported('named windows')
+        this.expectOp('(')
+        let partitionBy: Expression[] | undefined
+        if (this.acceptWord('PARTITION', 'BY')) {
+          partitionBy = [this.expression()]
+          while (this.acceptOp(',')) partitionBy.push(this.expression())
+        }
+        const orderBy = this.acceptWord('ORDER', 'BY') ? this.orderList() : undefined
+        const over = {
+          ...(partitionBy === undefined ? {} : { partitionBy }),
+          ...(orderBy === undefined ? {} : { orderBy }),
+        }
+        return { kind: 'call', name, args: [], over, ...this.#closeAt(start) }
+      }
       case 'WEIGHT_STRING':
         throw unsupported('WEIGHT_STRING')
     }
@@ -1812,7 +1832,7 @@ export class Parser {
       while (this.acceptOp(','))
     }
     this.expectOp(')')
-    if (this.isWord('OVER')) throw unsupported('window functions')
+    if (this.isWord('OVER')) throw unsupported(`${name} as a window function`)
     const canonical = NILADIC[name] ?? (name === 'SCHEMA' ? 'DATABASE' : name)
     return { kind: 'call', name: canonical, args, start, end: this.last }
   }

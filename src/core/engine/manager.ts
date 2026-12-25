@@ -70,6 +70,9 @@ import { OpenFiles } from './streams.ts'
 import { ClientWorld, type WorldHooks } from './world/client.ts'
 import { ServerGameState, type EntityLockdown } from './world/server.ts'
 
+/** The directories whose .sql files are none that install a resource, in lower case. */
+const NO_SEEDS: ReadonlySet<string> = new Set(['node_modules', 'migrations'])
+
 /** Where a process writes what it reports. */
 export interface ProcessOutput {
   /**
@@ -637,7 +640,9 @@ export class ResourceManager {
   /**
    * The .sql files of the resources directory of the server, by path, such
    * as those of resources and of categories like ESX's [SQL], then those of
-   * the resources outside it.
+   * the resources outside it. Those of directories named migrations are not
+   * among them: what they belong to applies them itself, in its own order,
+   * and keeps which it applied, so that they would run twice.
    */
   #sqlFiles(): { path: string; sql: string }[] {
     const found: { path: string; sql: string }[] = []
@@ -649,7 +654,7 @@ export class ResourceManager {
       for (const { name, directory: isDirectory } of entries) {
         const path = `${directory}/${name}`
         if (isDirectory) {
-          if (name !== 'node_modules' && !name.startsWith('.')) visit(path)
+          if (!NO_SEEDS.has(name.toLowerCase()) && !name.startsWith('.')) visit(path)
         } else if (name.toLowerCase().endsWith('.sql')) {
           const data = this.files.read(path)
           if (data !== undefined) found.push({ path, sql: decoder.decode(data) })

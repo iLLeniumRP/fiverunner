@@ -4,7 +4,7 @@ import { ScriptRuntime, type ResourceRuntime, type ScriptHost } from '../scripti
 import type { RegisteredNative } from '../natives/index.ts'
 import { typeInfo } from '../natives/types.ts'
 import { NativeContext } from './context.ts'
-import { addFile, MemoryFileSystem, type FileSystem } from './files.ts'
+import { addFile, MemoryFileSystem, type FileData, type FileSystem } from './files.ts'
 import { glob, normalizePath } from './glob.ts'
 import oxmysqlSource from './lua/oxmysql.lua?raw'
 import type { ResourceManager } from './manager.ts'
@@ -30,7 +30,7 @@ export interface ResourceDefinition {
    * resource; on clients, only those that FiveM's server sends them. Without
    * them, the resource has the files that are there.
    */
-  readonly files?: Readonly<Record<string, string | Uint8Array>>
+  readonly files?: Readonly<Record<string, FileData>>
   /**
    * The entries of its manifest in order, such as ['client_script', 'client.lua'].
    * Without them, the resource reads its fxmanifest.lua or __resource.lua.
@@ -304,7 +304,7 @@ export class Resource {
   }
 
   /** Files in the directory of the resource, as `files` names them. */
-  #filesOf(files: Readonly<Record<string, string | Uint8Array>>): MemoryFileSystem {
+  #filesOf(files: Readonly<Record<string, FileData>>): MemoryFileSystem {
     const own = new MemoryFileSystem()
     for (const [path, data] of Object.entries(files)) {
       addFile(own, normalizePath(`${this.#root}/${path}`), data)
@@ -326,7 +326,7 @@ export class Resource {
         const path = `${directory}/${name}`
         if (isDirectory) add(path)
         else if (sent === undefined || sent.has(path.slice(this.#root.length + 1))) {
-          addFile(files, path, given.read(path)!)
+          addFile(files, path, given.keep(path)!)
         }
       }
     }
@@ -335,9 +335,12 @@ export class Resource {
 
   #packForClients(): void {
     const { files } = this.manager
-    const packed: Record<string, Uint8Array> = {}
+    const packed: Record<string, FileData> = {}
     for (const path of clientFiles(files, this.#root, this.#metadata)) {
-      const data = files.read(`${this.#root}/${path}`)
+      // Clients run what a resource had as it started, and hardly read the pages and the images it sends them.
+      const data = isScript(path)
+        ? files.read(`${this.#root}/${path}`)
+        : files.keep(`${this.#root}/${path}`)
       if (data !== undefined) packed[path] = data
     }
     const manifest = 'fxmanifest.lua' in packed || '__resource.lua' in packed
@@ -588,6 +591,11 @@ function isStreamed(file: string): boolean {
   if (!file.startsWith('stream/') || dot === -1) return false
   const extension = file.slice(dot)
   return extension[1] === 'y' && extension !== '.ytyp'
+}
+
+/** Whether a file is one that FiveM's runtimes load, by its name. */
+function isScript(path: string): boolean {
+  return path.endsWith('.lua') || path.endsWith('.js')
 }
 
 /** Whether a script is what asset escrow leaves of one, which starts with these bytes. */

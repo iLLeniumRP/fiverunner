@@ -415,6 +415,34 @@ describe('MemoryFileSystem with sources', () => {
 })
 
 describe('addFile', () => {
+  it('keeps what files have now, and reads them from their sources once they are needed', () => {
+    const read: string[] = []
+    const source: FileSource = {
+      list: () => [{ name: 'a.png', directory: false }],
+      read: (path) => {
+        read.push(path)
+        return encode(`source ${path}`)
+      },
+    }
+    const files = new MemoryFileSystem({ 'b.txt': 'b' })
+    files.mount('web', source)
+    const image = files.keep('web/a.png')!
+    const text = files.keep('b.txt')!
+    files.write('web/a.png', encode('changed'))
+    files.writeAt('b.txt', 0, encode('x'))
+    expect([files.keep('web'), files.keep('missing.txt')]).toEqual([undefined, undefined])
+
+    const sent = new MemoryFileSystem({ 'a.png': 'old' })
+    expect([sent.lend('a.png', image), sent.lend('b.txt', text)]).toEqual([true, true])
+    expect(sent.lend('missing/a.png', image)).toBe(false)
+    expect(read).toEqual([])
+    expect(sent.read('a.png')).toEqual(encode('source a.png'))
+    expect(sent.read('b.txt')).toEqual(encode('b'))
+    sent.writeAt('b.txt', 0, encode('y'))
+    expect(text()).toEqual(encode('b'))
+    expect(files.read('b.txt')).toEqual(encode('x'))
+  })
+
   it('adds files with the directories their paths name, but not over directories', () => {
     const files = new MemoryFileSystem()
     addFile(files, 'a/b/c.txt', 'c')

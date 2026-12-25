@@ -854,4 +854,18 @@ it('prints', function() print('in the test') end)`)
     })
     expect(seen).toEqual(['a passed', 'b skipped'])
   })
+
+  it('lets the host free the servers of tests that ended before it starts others', async () => {
+    const seen: string[] = []
+    await run(
+      `it('a', function() end) it.skip('b', function() end) it('c', function() end)`,
+      {},
+      [],
+      {
+        onResult: ({ names }) => seen.push(names.join(' > ')),
+        collect: () => seen.push('collect'),
+      },
+    )
+    expect(seen).toEqual(['a', 'b', 'collect', 'c'])
+  })
 })

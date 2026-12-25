@@ -5,7 +5,7 @@ import type { FileSource } from '../core/engine/index.ts'
 import { compareUtf8 } from '../core/libc.ts'
 import { findTestFiles, openProject, type LocalProject } from '../node/project.ts'
 import { watchProject } from '../node/watch.ts'
-import { Coverage, runFile, type FileResult } from '../runner/index.ts'
+import { Coverage, fullName, runFile, type FileResult } from '../runner/index.ts'
 import { junitReport } from './junit.ts'
 import type { CliHost } from './main.ts'
 import { Reporter } from './report.ts'
@@ -19,11 +19,12 @@ it has a resources directory, whose server.cfg, if there is one, starts
 the resources of the server.
 
 Options:
-  -w, --watch     Run the tests again as files of the project change, until Ctrl+C
-  --junit <file>  Write a JUnit report of the tests to the file
-  --cfg <file>    On a server, run this file of the project instead of server.cfg
-  --coverage      Write the lines of Lua that the tests ran to coverage/lcov.info
-  -h, --help      Show this help
+  -t, --test <text>  Run only the tests whose full name, such as bank > deposits, has the text in it
+  -w, --watch        Run the tests again as files of the project change, until Ctrl+C
+  --junit <file>     Write a JUnit report of the tests to the file
+  --cfg <file>       On a server, run this file of the project instead of server.cfg
+  --coverage         Write the lines of Lua that the tests ran to coverage/lcov.info
+  -h, --help         Show this help
 `
 
 /** Where the report of coverage goes, in the project. */
@@ -35,6 +36,8 @@ interface Reports {
   readonly coverage: boolean
   /** The file of the project that servers exec in place of server.cfg. */
   readonly cfg: string | undefined
+  /** What the full names of the tests that run have in them. */
+  readonly named: string | undefined
 }
 
 /** Takes `--name <value>` out of the arguments: its value (undefined when absent, null when the value is missing). */
@@ -65,12 +68,15 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
   const paths = args.filter((arg) => !['-w', '--watch', '--coverage'].includes(arg))
   const junit = option(paths, '--junit')
   const cfg = option(paths, '--cfg')
-  for (const [name, value] of [
-    ['--junit', junit],
-    ['--cfg', cfg],
+  const long = option(paths, '--test')
+  const named = long === undefined ? option(paths, '-t') : long
+  for (const [name, value, needs] of [
+    ['--junit', junit, 'a file'],
+    ['--cfg', cfg, 'a file'],
+    ['--test', named, 'a text'],
   ] as const) {
     if (value === null) {
-      host.stderr(`fiverunner: ${name} needs a file\n\n${USAGE}`)
+      host.stderr(`fiverunner: ${name} needs ${needs}\n\n${USAGE}`)
       return 2
     }
   }
@@ -83,6 +89,7 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
     junit: junit ?? undefined,
     coverage: args.includes('--coverage'),
     cfg: cfg ?? undefined,
+    named: named ?? undefined,
   }
   if (!watching) return runTests(paths, reports, host)
   const interrupted = host.interrupted().then(() => false)
@@ -108,7 +115,7 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
 /** Runs the tests of the project in the directory that the tool runs in, in `paths`, as test does once. */
 async function runTests(
   args: readonly string[],
-  { junit, coverage, cfg }: Reports,
+  { junit, coverage, cfg, named }: Reports,
   host: CliHost,
 ): Promise<number> {
   const opened = openProject(host.cwd)
@@ -156,7 +163,8 @@ async function runTests(
   const results: FileResult[] = []
   const lines = coverage ? new Coverage() : undefined
   for (const path of paths) {
-    const result = await run(project, path, cfxlua, sqlite, quickjs, lines)
+    if (results.length > 0) host.collect?.()
+    const result = await run(project, path, cfxlua, sqlite, quickjs, lines, named, host.collect)
     results.push(result)
     reporter.file(result)
   }
@@ -165,7 +173,14 @@ async function runTests(
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, junitReport(results))
   }
-  const code = reporter.end(host.now() - start)
+  let code = reporter.end(host.now() - start)
+  if (
+    named !== undefined &&
+    results.every(({ tests }) => tests.every(({ names }) => !fullName(names).includes(named)))
+  ) {
+    host.stderr(`fiverunner: no test has ${JSON.stringify(named)} in its full name\n`)
+    code = 1
+  }
   if (lines !== undefined) {
     const file = join(host.cwd, LCOV)
     mkdirSync(dirname(file), { recursive: true })
@@ -185,6 +200,8 @@ async function run(
   sqlite: WebAssembly.Module,
   quickjs: WebAssembly.Module | undefined,
   coverage: Coverage | undefined,
+  named: string | undefined,
+  collect: (() => void) | undefined,
 ): Promise<FileResult> {
   try {
     return await runFile(
@@ -195,6 +212,8 @@ async function run(
         project,
         ...(quickjs === undefined ? {} : { quickjs }),
         ...(coverage === undefined ? {} : { coverage }),
+        ...(named === undefined ? {} : { named }),
+        ...(collect === undefined ? {} : { collect }),
       },
     )
   } catch (error) {

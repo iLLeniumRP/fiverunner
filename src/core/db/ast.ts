@@ -195,6 +195,11 @@ export type ExpressionNode =
       readonly star?: boolean
       readonly orderBy?: readonly OrderItem[]
       readonly separator?: string
+      /** The window of a window function, such as ROW_NUMBER: what OVER gives. */
+      readonly over?: {
+        readonly partitionBy?: readonly Expression[]
+        readonly orderBy?: readonly OrderItem[]
+      }
     }
   | { readonly kind: 'interval'; readonly value: Expression; readonly unit: IntervalUnit }
   | { readonly kind: 'exists'; readonly select: Select }

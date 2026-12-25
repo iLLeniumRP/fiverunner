@@ -2,6 +2,7 @@ export { Coverage } from './coverage.ts'
 export {
   DEFAULT_TIMEOUT,
   EPOCH,
+  fullName,
   runFile,
   TEST_RESOURCE,
   type Failure,

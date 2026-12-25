@@ -43,6 +43,15 @@ const STACK_SIZE = 4 * 1024 * 1024
 const MEMORY_LIMIT = 1024 * 1024 * 1024
 
 const decoder = new TextDecoder()
+const encoder = new TextEncoder()
+
+let view: DataView = new DataView(new ArrayBuffer(0))
+
+/** A view of the memory of a module, which the module replaces as it grows. */
+function viewOf(heap: Uint8Array): DataView {
+  if (view.buffer !== heap.buffer) view = new DataView(heap.buffer)
+  return view
+}
 
 /** quickjs-emscripten's interface, with the scripts of bytecode of native/quickjs.c. */
 class ScriptFFI extends QuickJSFFI {
@@ -53,6 +62,8 @@ class ScriptFFI extends QuickJSFFI {
     filename: string,
   ) => JSValuePointer
   readonly QTS_EvalScript: (ctx: JSContextPointer, bytecode: JSValueConstPointer) => JSValuePointer
+  readonly QTS_NewCodec: (ctx: JSContextPointer) => JSValuePointer
+  readonly QTS_NativeBuffer: (size: number) => number
 
   constructor(module: QuickJSEmscriptenModule) {
     super(module)
@@ -63,6 +74,8 @@ class ScriptFFI extends QuickJSFFI {
       'string',
     ])
     this.QTS_EvalScript = module.cwrap('QTS_EvalScript', 'number', ['number', 'number'])
+    this.QTS_NewCodec = module.cwrap('QTS_NewCodec', 'number', ['number'])
+    this.QTS_NativeBuffer = module.cwrap('QTS_NativeBuffer', 'number', ['number'])
   }
 }
 
@@ -81,11 +94,34 @@ export function loadJavaScript(wasm: WebAssembly.Module): Promise<QuickJSWASMMod
 /** What evalCode gives: the value of the code, or what it threw. */
 type ScriptResult = ReturnType<QuickJSContext['evalCode']>
 
+/** The Emscripten module of QuickJS, with what native/quickjs.c calls of the host. */
+interface ScriptModule {
+  readonly HEAPU8: Uint8Array
+  _malloc(size: number): number
+  _free(pointer: number): void
+  /** The runtimes of the contexts of the module, which run the natives that the contexts call. */
+  runtimes?: Map<JSContextPointer, JavaScriptRuntime>
+  invokeNative?: (ctx: JSContextPointer, id: number, count: number) => void
+}
+
+/** The tags of the values in the buffer of calls of natives, as native/quickjs.c has them. */
+const Tag = {
+  undefined: 0,
+  null: 1,
+  false: 2,
+  true: 3,
+  number: 4,
+  text: 5,
+  bytes: 6,
+  array: 7,
+  error: 8,
+} as const
+
 /** What quickjs-emscripten keeps private of a context, which runs the scripts of bytecode as it runs code. */
 interface ContextInternals {
   readonly ctx: { readonly value: JSContextPointer }
   readonly rt: { readonly value: JSRuntimePointer }
-  readonly module: { _malloc(size: number): number; _free(pointer: number): void }
+  readonly module: ScriptModule
   readonly memory: {
     newHeapCharPointer(code: string): {
       consume<T>(fn: (pointer: { value: { ptr: BorrowedHeapCharPointer; strlen: number } }) => T): T
@@ -97,6 +133,28 @@ interface ContextInternals {
 }
 
 /**
+ * Where a host keeps the bytecode of scripts from one process to the next, such as on its disk.
+ * QuickJS runs what it gives without checks, so it gives back only what its build of QuickJS made.
+ */
+export interface ScriptStore {
+  /** The key of a script, which tells its name and its source from all others. */
+  key(name: string, source: string | Uint8Array): string
+  load(key: string): Uint8Array | undefined
+  /** Keeps the bytecode of a script, if it can. */
+  save(key: string, bytecode: Uint8Array): void
+}
+
+let store: ScriptStore | undefined
+
+/** Has the process take the bytecode of scripts from `kept`, and keep there what it compiles. */
+export function keepScripts(kept: ScriptStore | undefined): void {
+  store = kept
+}
+
+/** The length from which sources are worth keeping their bytecode in a store. */
+const STORED_SOURCE = 4096
+
+/**
  * The bytecode of the scripts that runtimes ran, by their names and sources, which each
  * process compiles once: parsing the bundles of resources takes QuickJS longer than running
  * them, and every server and client of a run loads the same ones.
@@ -106,6 +164,17 @@ let scriptBytes = 0
 
 /** The most bytes of bytecode that the cache keeps, the scripts that ran first going first. */
 const SCRIPT_CACHE_LIMIT = 1024 * 1024 * 1024
+
+/** Keeps the bytecode of a script for the runtimes of the process that load it next. */
+function remember(key: string, bytecode: Uint8Array): void {
+  scripts.set(key, bytecode)
+  scriptBytes += bytecode.length
+  for (const [old, bytes] of scripts) {
+    if (scriptBytes <= SCRIPT_CACHE_LIMIT) break
+    scripts.delete(old)
+    scriptBytes -= bytes.length
+  }
+}
 
 /** A value that node:sqlite binds, of what msgpack packed in the context: by position, or by name in one object. */
 function bindingOf(object: MsgpackObject): SqlValue | Row {
@@ -245,12 +314,11 @@ export class JavaScriptRuntime implements ResourceRuntime {
    */
   runFile(path: string, source: string | Uint8Array): boolean {
     const name = path.startsWith('@') ? path : `@${this.host.resource}/${path}`
-    const text = typeof source === 'string' ? source : decoder.decode(source)
     this.#entries++
     this.#depth++
     let result
     try {
-      result = this.#evalScript(text, name)
+      result = this.#evalScript(source, name)
     } finally {
       this.#depth--
     }
@@ -405,6 +473,8 @@ export class JavaScriptRuntime implements ResourceRuntime {
     // The database closes the connections of a resource that stops, rolling back their transactions.
     for (const connection of this.#connections.values()) connection.release()
     this.#connections.clear()
+    const { ctx, module } = this.#vm as unknown as ContextInternals
+    module.runtimes!.delete(ctx.value)
     this.#vm.dispose()
     this.#runtime.dispose()
   }
@@ -422,15 +492,19 @@ export class JavaScriptRuntime implements ResourceRuntime {
       handle.dispose()
     }
     vm.setProp(bridge, 'server', host.natives.client ? vm.false : vm.true)
+    const { ctx, memory, module } = vm as unknown as ContextInternals
+    const runtimes = (module.runtimes ??= new Map())
+    runtimes.set(ctx.value, this)
+    module.invokeNative ??= (ctx, id, count) => runtimes.get(ctx)!.#invokeNative(id, count)
+    const codec = memory.heapValueHandle(this.#ffi.QTS_NewCodec(ctx.value))
+    vm.setProp(bridge, 'codec', codec)
+    codec.dispose()
     define('trace', (text) => host.trace(vm.getString(text)))
     define('clock', () => vm.newNumber(host.clock() / 1000))
     define('wallClock', () => vm.newNumber(host.wallClock()))
     define('hasNative', (name) => (host.natives.find(vm.getString(name)) ? vm.true : vm.false))
     define('native', (name) => this.#loadNative(vm.getString(name)))
     define('invoke', (id, ...args) => this.#invoke(vm.getNumber(id), args))
-    define('canonicalizeRef', (index) =>
-      vm.newString(`${host.resource}:${host.instanceId}:${vm.getNumber(index)}`),
-    )
     define('invokeFunctionReference', (ref, args) => {
       const results = host.invokeFunctionReference(vm.getString(ref), this.#bytes(args))
       if (results === undefined)
@@ -550,6 +624,9 @@ export class JavaScriptRuntime implements ResourceRuntime {
         return null
       }),
     )
+    const references = vm.newString(`${host.resource}:${host.instanceId}:`)
+    vm.setProp(bridge, 'references', references)
+    references.dispose()
     const resourcePath = vm.newString(host.resourcePath)
     vm.setProp(bridge, 'resourcePath', resourcePath)
     resourcePath.dispose()
@@ -661,17 +738,24 @@ export class JavaScriptRuntime implements ResourceRuntime {
 
   /**
    * Runs a script in the global scope of the context, as evalCode does with its type global,
-   * from its bytecode, which it compiles the first time the process runs the script.
+   * from its bytecode, which it compiles the first time the process runs the script, unless
+   * the host kept it.
    */
-  #evalScript(source: string, name: string): ScriptResult {
+  #evalScript(source: string | Uint8Array, name: string): ScriptResult {
     const vm = this.#vm
     const { ctx, memory } = vm as unknown as ContextInternals
-    const key = `${name}\0${source}`
+    const kept = source.length < STORED_SOURCE ? undefined : store
+    const text = () => (typeof source === 'string' ? source : decoder.decode(source))
+    const key = kept === undefined ? `${name}\0${text()}` : kept.key(name, source)
     let bytecode = scripts.get(key)
+    if (bytecode === undefined) {
+      bytecode = kept?.load(key)
+      if (bytecode !== undefined) remember(key, bytecode)
+    }
     if (bytecode === undefined) {
       const compiled = this.#resultOf(
         memory
-          .newHeapCharPointer(source)
+          .newHeapCharPointer(text())
           .consume(({ value }) =>
             this.#ffi.QTS_CompileScript(ctx.value, value.ptr, value.strlen, name),
           ),
@@ -679,13 +763,8 @@ export class JavaScriptRuntime implements ResourceRuntime {
       if (compiled.error !== undefined) return compiled
       bytecode = this.#bytes(compiled.value)
       compiled.value.dispose()
-      scripts.set(key, bytecode)
-      scriptBytes += bytecode.length
-      for (const [old, bytes] of scripts) {
-        if (scriptBytes <= SCRIPT_CACHE_LIMIT) break
-        scripts.delete(old)
-        scriptBytes -= bytes.length
-      }
+      remember(key, bytecode)
+      kept?.save(key, bytecode)
     }
     const buffer = vm.newArrayBuffer(bytecode.buffer as ArrayBuffer)
     try {
@@ -727,7 +806,105 @@ export class JavaScriptRuntime implements ResourceRuntime {
     return array
   }
 
-  /** Runs a native with what a script passed, and gives what the script gets. */
+  /**
+   * Runs a native with the arguments that native/quickjs.c left in its buffer, and leaves what the
+   * script gets there. The native may run scripts that call others, which take the buffer meanwhile.
+   */
+  #invokeNative(id: number, count: number): void {
+    let result: DirectValue | DirectValue[] | Error
+    try {
+      const results = this.host.natives.invokeDirectly(
+        this,
+        this.#natives[id],
+        this.#nativeArguments(count),
+      )
+      result = results.length === 1 ? results[0] : results.length === 0 ? undefined : results
+    } catch (error) {
+      result = error instanceof Error ? error : new Error(String(error))
+    }
+    this.#writeNative(result, 0)
+  }
+
+  #nativeArguments(count: number): DirectValue[] {
+    const { module } = this.#vm as unknown as ContextInternals
+    let at = this.#ffi.QTS_NativeBuffer(0)
+    const heap = module.HEAPU8
+    const view = viewOf(heap)
+    const values: DirectValue[] = []
+    for (let i = 0; i < count; i++) {
+      const tag = heap[at++]!
+      switch (tag) {
+        case Tag.null:
+          values.push(null)
+          break
+        case Tag.false:
+        case Tag.true:
+          values.push(tag === Tag.true)
+          break
+        case Tag.number:
+          values.push(view.getFloat64(at, true))
+          at += 8
+          break
+        case Tag.text:
+        case Tag.bytes: {
+          const length = view.getUint32(at, true)
+          at += 4
+          const bytes = heap.subarray(at, at + length)
+          values.push(tag === Tag.text ? decoder.decode(bytes) : bytes.slice())
+          at += length
+          break
+        }
+        default:
+          values.push(undefined)
+      }
+    }
+    return values
+  }
+
+  /** Writes a result of a native, or what it threw, in the buffer of its call from `at`, and gives where it ends. */
+  #writeNative(value: DirectValue | DirectValue[] | Error, at: number): number {
+    const { module } = this.#vm as unknown as ContextInternals
+    const size =
+      typeof value === 'string' ? value.length * 3 : value instanceof Uint8Array ? value.length : 8
+    const start = this.#ffi.QTS_NativeBuffer(at + 5 + size) + at
+    const heap = module.HEAPU8
+    const tag = (tag: number) => {
+      heap[start] = tag
+      return at + 1
+    }
+    const counted = (kind: number, length: number) => {
+      viewOf(heap).setUint32(start + 1, length, true)
+      return tag(kind) + 4
+    }
+    switch (typeof value) {
+      case 'undefined':
+        return tag(Tag.undefined)
+      case 'boolean':
+        return tag(value ? Tag.true : Tag.false)
+      case 'number':
+        viewOf(heap).setFloat64(start + 1, value, true)
+        return tag(Tag.number) + 8
+      case 'string': {
+        const { written } = encoder.encodeInto(value, heap.subarray(start + 5, start + 5 + size))
+        return counted(Tag.text, written) + written
+      }
+      default:
+        break
+    }
+    if (value === null) return tag(Tag.null)
+    if (value instanceof Uint8Array) {
+      heap.set(value, start + 5)
+      return counted(Tag.bytes, value.length) + value.length
+    }
+    if (value instanceof Error) {
+      return this.#writeNative(value.message, this.#writeNative(value.name, tag(Tag.error)))
+    }
+    let end = counted(Tag.array, (value as readonly DirectValue[]).length)
+    for (const item of value as readonly DirectValue[]) end = this.#writeNative(item, end)
+    return end
+  }
+
+  /** Runs a native with what a script passed, where some of it goes through handles, and gives what the script gets. */
   #invoke(id: number, args: QuickJSHandle[]): QuickJSHandle {
     const values = args.map((handle) => this.#read(handle))
     const results = this.host.natives.invokeDirectly(this, this.#natives[id], values)
