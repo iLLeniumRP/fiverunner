@@ -486,7 +486,7 @@ export class OxMysql {
       (client) => {
         this.#connecting = false
         // FiveRunner's own database starts with the tables of the .sql files of the resources.
-        const seeds = this.#host.seeds()
+        const seeds = client.seeded ? [] : this.#host.seeds()
         for (const error of client.seed(seeds)) {
           this.#host.diagnose(`FiveRunner's database failed to run a statement: ${error}`)
         }

@@ -106,7 +106,7 @@ local function addTest(name, mode, title, fn, timeout)
         raise(string_format("bad argument #3 to '%s' (milliseconds expected, got %s)", name, got))
     end
     checkLoading(name)
-    tests[#tests + 1] = { name = title, suite = suite, mode = mode, fn = fn, timeout = timeout }
+    tests[#tests + 1] = { name = title, suite = suite, mode = mode == 'afterCrash' and 'run' or mode, afterCrash = mode == 'afterCrash', fn = fn, timeout = timeout }
 end
 
 -- describe and it, which skip and only mark: tests that are skipped do not
@@ -128,6 +128,11 @@ end
 
 describe = entry('describe', addSuite)
 it = entry('it', addTest)
+-- Adds a test whose server starts after the server of the test before it was
+-- killed as that test ended, on the database that it left.
+it.afterCrash = function(...)
+    addTest('it.afterCrash', 'afterCrash', ...)
+end
 test = entry('test', addTest)
 
 -- beforeEach and afterEach, which add hooks to the describe they are in.
@@ -791,7 +796,7 @@ local index = target.test
 if index == nil then
     local collected = {}
     for i, entry in ipairs(tests) do
-        collected[i] = { names = namesOf(entry), mode = modeOf(entry), timeout = entry.timeout }
+        collected[i] = { names = namesOf(entry), mode = modeOf(entry), timeout = entry.timeout, afterCrash = entry.afterCrash }
     end
     index = ask('collected', { tests = collected, failure = loadFailure })
 end

@@ -214,7 +214,7 @@ export class MariaDb implements Catalog, SqliteAccess {
   readonly db: SqliteDatabase
   readonly schema: string
   readonly zone: TimeZone
-  readonly clock: () => number
+  clock: () => number
   readonly random: () => number
   readonly #tables = new Map<string, TableSchema>()
   readonly #views = new Map<string, ViewSchema>()
@@ -243,6 +243,12 @@ export class MariaDb implements Catalog, SqliteAccess {
     const database = new MariaDb(sqlite, options)
     database.#setUp()
     return database
+  }
+
+  /** Leaves what a server that crashed had committed, for one that starts next, whose time `clock` gives. */
+  outlive(clock: () => number): void {
+    this.transactionOwner?.close()
+    this.clock = clock
   }
 
   #setUp(): void {
@@ -527,7 +533,8 @@ export class Connection implements SqliteAccess {
       const owner = database.transactionOwner
       // COMMIT and ROLLBACK outside of a transaction do nothing, as MariaDB's: a statement that changed a
       // table committed this connection's transaction, and another connection may have opened one since.
-      const noOp = (statement.kind === 'commit' || statement.kind === 'rollback') && !this.inTransaction
+      const noOp =
+        (statement.kind === 'commit' || statement.kind === 'rollback') && !this.inTransaction
       if (owner !== undefined && owner !== this && !noOp && !LOCK_FREE.has(statement.kind)) {
         throw new Error(
           `Connection ${this.id} ran a statement while connection ${owner.id} had a transaction open`,

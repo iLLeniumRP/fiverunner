@@ -135,6 +135,12 @@ function describe(name, fn) end
 ---@param timeout? integer
 function it(name, fn, timeout) end
 
+--- Adds a test whose server starts after the one of the test before it was killed, on the database that it left.
+---@param name string
+---@param fn fun()
+---@param timeout? integer
+function it.afterCrash(name, fn, timeout) end
+
 --- Adds a test.
 ---@param name string
 ---@param fn fun()

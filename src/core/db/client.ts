@@ -131,6 +131,8 @@ export interface DatabaseClient {
   readonly version: string
   /** A connection of the pool, which keeps the session it had when it was given back. */
   connection(): DatabaseConnection
+  /** Whether it has the tables of the .sql files, from a server before this one. */
+  readonly seeded: boolean
   /** Runs the statements of .sql files, as importing them does, and gives the errors of those that failed. */
   seed(files: readonly { readonly path: string; readonly sql: string }[]): string[]
 }
@@ -273,9 +275,11 @@ export class SqliteClient implements DatabaseClient {
   readonly #idle: SqliteConnection[] = []
   readonly zone: TimeZone
   readonly version: string
+  readonly seeded: boolean
 
-  private constructor(database: MariaDb, zone: TimeZone) {
+  private constructor(database: MariaDb, zone: TimeZone, seeded = false) {
     this.#database = database
+    this.seeded = seeded
     this.zone = zone
     this.version = String(database.connect().systemVariable('version'))
   }
@@ -286,6 +290,15 @@ export class SqliteClient implements DatabaseClient {
   ): Promise<SqliteClient> {
     const database = await MariaDb.create(module, options)
     return new SqliteClient(database, options.zone)
+  }
+
+  /**
+   * The database for the server that starts after the one of this client crashed: what was committed,
+   * without the connections and the transaction it had open. The .sql files do not run again.
+   */
+  afterCrash(clock: () => number): SqliteClient {
+    this.#database.outlive(clock)
+    return new SqliteClient(this.#database, this.zone, true)
   }
 
   connection(): DatabaseConnection {

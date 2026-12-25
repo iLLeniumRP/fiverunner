@@ -58,6 +58,7 @@ A test file runs as a server script of a resource of its own, `fiverunner`, whic
 
 - `describe(name, fn)` groups tests, and may hold other describes.
 - `it(name, fn, timeout)` adds a test, which `test` adds too. A test fails if it does not end within its timeout: 5000 milliseconds, unless it gives its own.
+- `it.afterCrash(name, fn, timeout)` adds a test whose server starts after the one of the test before it was killed, as that test ended: no resource stopped, nobody left, and the clock is a minute on. It has the database that the killed server left, without what was in a transaction that was still open, and nothing else of it: KVP and written files start anew. `-t` with its name runs the test before it too.
 - `it.skip` and `describe.skip` skip tests. `it.only` and `describe.only` run tests alone: once a file marks a test with only, its other tests are skipped.
 - `beforeEach(fn)` and `afterEach(fn)` add hooks to the describe they are in, or to the file. A test runs after the `beforeEach` hooks of its describes, from the outermost in, and before their `afterEach` hooks, from the innermost out, the last added first. When a `beforeEach` hook fails, the test does not run, but the `afterEach` hooks do.
 

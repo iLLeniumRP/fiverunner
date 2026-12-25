@@ -451,6 +451,65 @@ end`,
     ])
   })
 
+  it('goes on from the database of a server that was killed, without its open transaction', async () => {
+    const files = {
+      ...resource('bank', ''),
+      'resources/bank/bank.sql':
+        'CREATE TABLE deposits (amount INT);\nINSERT INTO deposits VALUES (50);',
+    }
+    const source = `local function amounts()
+    local found = {}
+    for _, row in ipairs(exports.oxmysql:query_async('SELECT amount FROM deposits ORDER BY amount')) do found[#found + 1] = row.amount end
+    return found
+end
+it('before', function()
+    exports.oxmysql:insert_async('INSERT INTO deposits VALUES (?)', { 100 })
+    SetResourceKvp('kept', 'yes')
+    Wait(4000)
+    CreateThread(function()
+        exports.oxmysql:startTransaction(function(query)
+            query('INSERT INTO deposits VALUES (?)', { 999 })
+            Wait(60000)
+        end)
+    end)
+    Wait(100)
+end)
+it.afterCrash('killed', function()
+    expect(amounts()).toEqual({ 50, 100 })
+    expect(GetResourceKvpString('kept')).toBeNil()
+    expect(os.time()).toBeGreaterThanOrEqual(${EPOCH / 1000 + 64})
+    exports.oxmysql:insert_async('INSERT INTO deposits VALUES (?)', { 200 })
+end)
+it.afterCrash('killed again', function() expect(amounts()).toEqual({ 50, 100, 200 }) end)
+it('anew', function() expect(amounts()).toEqual({ 50 }) end)`
+    const options = { sqlite: await sqlite() }
+    expect(outcomes(await run(source, files, ['ensure oxmysql'], options))).toEqual([
+      ['before', 'passed'],
+      ['killed', 'passed'],
+      ['killed again', 'passed'],
+      ['anew', 'passed'],
+    ])
+    const named = await run(source, files, ['ensure oxmysql'], {
+      ...options,
+      named: 'killed again',
+    })
+    expect(outcomes(named)).toEqual([
+      ['before', 'passed'],
+      ['killed', 'passed'],
+      ['killed again', 'passed'],
+      ['anew', 'skipped'],
+    ])
+  })
+
+  it('fails a test after a crash when no test ran before it', async () => {
+    const source = `it.skip('before', function() end)
+it.afterCrash('killed', function() end)`
+    expect(outcomes(await run(source))).toEqual([
+      ['before', 'skipped'],
+      ['killed', 'failed', 'it.afterCrash needs the test before it, which did not run @'],
+    ])
+  })
+
   it('runs each test on a server that just started: no rows, players, entities or state bags of the tests before', async () => {
     const files = {
       ...resource('bank', ''),

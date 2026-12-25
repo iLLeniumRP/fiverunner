@@ -22,6 +22,7 @@ import { LuaFatalError, type WatchdogOptions } from '../core/lua/index.ts'
 import { LuaVector } from '../core/lua/values.ts'
 import { defineNative, type ResultType } from '../core/natives/index.ts'
 import { typeInfo, type NativePointer } from '../core/natives/types.ts'
+import { SqliteClient } from '../core/db/client.ts'
 import { UTC } from '../core/scripting/time.ts'
 import type { Coverage } from './coverage.ts'
 import client from './lua/client.lua?raw'
@@ -38,6 +39,9 @@ export const DEFAULT_TIMEOUT = 5000
 
 /** Milliseconds since the epoch by the wall clocks of the servers of tests as they start: 2026-01-01 at midnight UTC. */
 export const EPOCH = Date.UTC(2026, 0, 1)
+
+/** Milliseconds from the crash of a server to the start of the next one. */
+const DOWNTIME = 60_000
 
 /** Interrupts the scripts of tests that run for 5 seconds without returning, which would hang the run. */
 const WATCHDOG: WatchdogOptions = { timeoutMs: 5000 }
@@ -136,6 +140,15 @@ interface Collected {
   readonly names: readonly string[]
   readonly mode: 'run' | 'skip' | 'only'
   readonly timeout: number | undefined
+  /** Whether its server starts on what the server of the test before it left as it was killed. */
+  readonly afterCrash: boolean
+}
+
+/** What a server that was killed leaves for the next one. */
+interface Remains {
+  readonly database: SqliteClient | undefined
+  /** When it was killed, in milliseconds since the epoch. */
+  readonly at: number
 }
 
 /** What the harness reports once the file loaded: its tests, or why it did not load. */
@@ -178,18 +191,33 @@ export async function runFile(file: TestFile, options: RunOptions): Promise<File
     return { path: file.path, tests: [], failure: loaded.failure, output }
   }
   const results: TestResult[] = []
+  let remains: Remains | undefined
   for (const [index, test] of loaded.tests.entries()) {
     let result: TestResult
-    if (!runs(loaded, test, options.named)) {
+    const before = remains
+    remains = undefined
+    const leaves = (world: World) => {
+      if (loaded.tests[index + 1]?.afterCrash === true) remains = world.remains()
+    }
+    if (!runs(loaded, index, options.named)) {
       result = { names: test.names, status: 'skipped', failures: [], duration: 0, output: [] }
+    } else if (test.afterCrash && before === undefined) {
+      const failures = [failure('it.afterCrash needs the test before it, which did not run')]
+      result = { names: test.names, status: 'failed', failures, duration: 0, output: [] }
     } else if (index + 1 === first?.test) {
-      const running = runTest(first, test)
+      const running = runTest(first, test, leaves)
       // The servers of tests that ended take hundreds of megabytes, so nothing here holds them.
       first = undefined
       result = await running
     } else {
       options.collect?.()
-      result = await runTest(await World.create(options, file, index + 1), test)
+      const world = await World.create(
+        options,
+        file,
+        index + 1,
+        test.afterCrash ? before : undefined,
+      )
+      result = await runTest(world, test, leaves)
     }
     options.onResult?.(result)
     results.push(result)
@@ -212,19 +240,28 @@ export function fullName(names: readonly string[]): string {
 }
 
 /**
- * Whether `test` of the file that `loaded` collected runs: it is not skipped, and, if tests are
- * marked with only, it is, and its full name has `named` in it, if that is given.
+ * Whether test `index` of the file that `loaded` collected runs: it is not skipped, and, if tests are
+ * marked with only, it is, and its full name has `named` in it, if that is given. So does a test
+ * that the next one goes on from, if that one runs.
  */
-function runs(loaded: Loaded, test: Collected, named: string | undefined): boolean {
+function runs(loaded: Loaded, index: number, named: string | undefined): boolean {
+  const test = loaded.tests[index]!
+  if (test.mode === 'skip') return false
+  if (loaded.tests[index + 1]?.afterCrash === true && runs(loaded, index + 1, named)) return true
   if (named !== undefined && !fullName(test.names).includes(named)) return false
   const only = loaded.tests.some(({ mode }) => mode === 'only')
-  return test.mode !== 'skip' && (!only || test.mode === 'only')
+  return !only || test.mode === 'only'
 }
 
-/** Runs `test` in `world`, the server that runs it. */
-async function runTest(world: World, test: Collected): Promise<TestResult> {
+/** Runs `test` in `world`, the server that runs it, and calls `ended` before anything lets go of it. */
+async function runTest(
+  world: World,
+  test: Collected,
+  ended: (world: World) => void,
+): Promise<TestResult> {
   const timeout = test.timeout ?? DEFAULT_TIMEOUT
   await world.run(timeout, () => world.ran !== undefined)
+  ended(world)
   const { ran } = world
   let failures: readonly Failure[]
   if (ran === undefined) {
@@ -299,6 +336,9 @@ class World {
   readonly #received: Received[] = []
   /** What the server failed with, if it crashed. */
   crash: Failure | undefined
+  /** When its wall clock started. */
+  readonly #epoch: number
+  #database: SqliteClient | undefined
 
   private constructor(
     engine: Engine,
@@ -307,7 +347,9 @@ class World {
     options: RunOptions,
     file: string,
     test: number | undefined,
+    epoch: number,
   ) {
+    this.#epoch = epoch
     this.engine = engine
     this.output = output
     this.#pending = pending
@@ -319,13 +361,16 @@ class World {
   /**
    * Starts a server for the tests of `file`: the project, then the
    * resource that runs the tests, which runs the `test`th of them, or
-   * collects them and runs the first that runs.
+   * collects them and runs the first that runs. `remains` is what a server
+   * before it left, if it goes on from that.
    */
   static async create(
     options: RunOptions,
     file: TestFile,
     test: number | undefined,
+    remains?: Remains,
   ): Promise<World> {
+    const epoch = remains === undefined ? EPOCH : remains.at + DOWNTIME
     const output = new Output(options.onLine)
     const pending: Promise<unknown>[] = []
     let world: World | undefined
@@ -356,7 +401,7 @@ class World {
       cfxlua: options.cfxlua,
       ...(options.quickjs === undefined ? {} : { quickjs: options.quickjs }),
       ...(options.sqlite === undefined ? {} : { sqlite: options.sqlite }),
-      epoch: EPOCH,
+      epoch,
       output: ({ name }) => output.of(name),
       server: {
         ...lines,
@@ -373,14 +418,19 @@ class World {
           ? {}
           : {
               database: (database) => {
-                const opened = sqlite(database)
-                pending.push(opened)
+                const left = remains?.database?.afterCrash(database.clock)
+                const opened = left === undefined ? sqlite(database) : Promise.resolve(left)
+                pending.push(
+                  opened.then((client) => {
+                    if (client instanceof SqliteClient) world!.#database = client
+                  }),
+                )
                 return opened
               },
             }),
       },
     })
-    world = new World(engine, output, pending, options, file.path, test)
+    world = new World(engine, output, pending, options, file.path, test, epoch)
     world.#survive(() => {
       const { server } = engine
       server.scanResources()
@@ -407,6 +457,11 @@ class World {
         .start()
     })
     return world
+  }
+
+  /** What it leaves if it is killed now. */
+  remains(): Remains {
+    return { database: this.#database, at: this.#epoch + this.engine.clock.now }
   }
 
   /**
@@ -464,7 +519,7 @@ class World {
         this.loadOutput = this.output.lines
         const index =
           loaded.failure === undefined
-            ? loaded.tests.findIndex((t) => runs(loaded, t, this.#options.named))
+            ? loaded.tests.findIndex((_, index) => runs(loaded, index, this.#options.named))
             : -1
         if (index >= 0) this.test = index + 1
         return pack(this.test ?? null)
@@ -749,7 +804,7 @@ function collectedOf(value: unknown): Collected {
   if (timeout !== undefined && typeof timeout !== 'number') {
     throw new Error('Timeouts are numbers')
   }
-  return { names: list(test.names).map(text), mode, timeout }
+  return { names: list(test.names).map(text), mode, timeout, afterCrash: test.afterCrash === true }
 }
 
 function failureOf(value: unknown): Failure {
