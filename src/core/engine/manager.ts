@@ -107,6 +107,8 @@ export interface ResourceManagerOptions {
   readonly gameBuild?: number
   /** What hears of the lines of the Lua of resources, as LuaState.watchLines tells them, if anything does. */
   readonly lines?: (chunk: string, line: number) => void
+  /** Whether scripts of JavaScript remember where they created their maps, sets and timers, which takes time: not by default. */
+  readonly tracking?: boolean
   /** The KVP of the resources, which FiveM keeps in a database: an empty one by default. */
   readonly kvp?: KvpStore
   /**
@@ -185,6 +187,8 @@ export class ResourceManager {
   readonly kvp: KvpStore
   /** What hears of the lines of the Lua of resources, if anything does. */
   readonly lines: ((chunk: string, line: number) => void) | undefined
+  /** Whether scripts of JavaScript remember where they created their maps, sets and timers. */
+  readonly tracking: boolean
   /** The files of the process, which its resources are in. */
   readonly files: FileSystem
   /** The files that handles of the process have open, which Windows keeps others from. */
@@ -295,6 +299,7 @@ export class ResourceManager {
     this.watchdog = options.watchdog
     this.kvp = options.kvp ?? new KvpStore()
     this.lines = options.lines
+    this.tracking = options.tracking ?? false
     this.files = options.files ?? new MemoryFileSystem()
     this.openFiles = new OpenFiles(this.files)
     this.http = options.http ?? fetchHttpClient

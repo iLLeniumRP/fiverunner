@@ -13,6 +13,7 @@ export {
   type OutputStream,
 } from './runtime.ts'
 export {
+  excuse,
   HostArgs,
   LuaHostFunction,
   LuaRef,

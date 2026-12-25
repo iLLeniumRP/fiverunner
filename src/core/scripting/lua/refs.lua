@@ -205,6 +205,21 @@ function fiverunner.duplicateRef(index)
     return index
 end
 
+local collectgarbage, next = collectgarbage, next
+
+-- Collects garbage, then gives the bytes of the memory of the scripts, their threads that wait, the
+-- references of their functions and their event handlers. Finalizers let go of references, so
+-- what these held goes the second time.
+function fiverunner.measure()
+    collectgarbage('collect')
+    collectgarbage('collect')
+    local count = 0
+    for _ in next, references do
+        count = count + 1
+    end
+    return collectgarbage('count') * 1024, fiverunner.countThreads(), count, fiverunner.countHandlers()
+end
+
 -- Takes a holder of a reference away, forgetting it once none is left.
 function fiverunner.deleteRef(index)
     local entry = references[index]

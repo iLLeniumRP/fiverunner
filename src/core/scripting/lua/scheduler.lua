@@ -447,6 +447,11 @@ function fiverunner.runFile(chunk)
     flush()
 end
 
+-- The threads that wait for a time, and those that the current call created.
+function fiverunner.countThreads()
+    return #queue + #pending
+end
+
 fiverunner.createThreadNow = createThreadNow
 fiverunner.runWithBoundaryEnd = runWithBoundaryEnd
 fiverunner.flush = flush

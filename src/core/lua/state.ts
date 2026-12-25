@@ -295,6 +295,23 @@ export class HostArgs {
   }
 }
 
+/** Milliseconds that the watchdogs do not count. */
+let excused = 0
+/** When the host function started that no watchdog counts, while one runs. */
+let excusing: number | undefined
+
+/** Runs a host function whose time no watchdog counts, as scripts wait for it through no fault of theirs. */
+export function excuse<T>(run: () => T): T {
+  if (excusing !== undefined) return run()
+  const started = (excusing = performance.now())
+  try {
+    return run()
+  } finally {
+    excusing = undefined
+    excused += performance.now() - started
+  }
+}
+
 /**
  * One Lua state (one FiveM script runtime) inside a LuaRuntime.
  *
@@ -319,6 +336,7 @@ export class LuaState {
   /** How many calls the host made into the state, nested ones included. */
   #calls = 0
   #sliceStart = 0
+  #excusedBefore = 0
   /** When the watchdog last raised its error in this slice, if it did. */
   #interruptedAt: number | undefined
   #watchdog: Required<WatchdogOptions> | undefined
@@ -830,13 +848,15 @@ export class LuaState {
     const watchdog = this.#watchdog
     if (watchdog === undefined) return 0
     const now = performance.now()
-    const elapsed = now - this.#sliceStart
+    if (excusing !== undefined) return 0
+    const waited = excused - this.#excusedBefore
+    const elapsed = now - this.#sliceStart - waited
     if (elapsed >= watchdog.killAfterMs) {
       throw this.#die(
         `Lua state stopped: a script kept running for ${Math.round(elapsed)} ms after the watchdog raised an error`,
       )
     }
-    if (now - (this.#interruptedAt ?? this.#sliceStart) < watchdog.timeoutMs) return 0
+    if (now - (this.#interruptedAt ?? this.#sliceStart + waited) < watchdog.timeoutMs) return 0
     this.#interruptedAt = now
     this.#pushInLua(
       L,
@@ -848,6 +868,7 @@ export class LuaState {
   /** Starts a slice of time that scripts run in until they return to JavaScript. */
   #startSlice(): void {
     this.#sliceStart = performance.now()
+    this.#excusedBefore = excused
     this.#interruptedAt = undefined
   }
 

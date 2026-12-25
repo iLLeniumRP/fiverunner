@@ -5,6 +5,7 @@ import {
   EPOCH,
   runFile,
   type FileResult,
+  type Measure,
   type OutputLine,
   type RunOptions,
 } from '../../src/runner/index.ts'
@@ -926,5 +927,87 @@ it('prints', function() print('in the test') end)`)
       },
     )
     expect(seen).toEqual(['a', 'b', 'collect', 'c'])
+  })
+})
+
+describe('Measuring', () => {
+  /** A resource whose server script is JavaScript. */
+  const javascript = (server: string) => ({
+    'resources/kept/fxmanifest.lua': `fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.js'`,
+    'resources/kept/server.js': server,
+  })
+
+  it('tells what scripts of JavaScript hold, where they created it, and the events of clients', async () => {
+    const measured: Measure[] = []
+    const result = await run(
+      `it('measures', function()
+        local ann = fiverunner.connect({ name = 'Ann', resources = {}, fps = 20 })
+        fiverunner.measure('before')
+        for _ = 1, 10 do ann:emit('keep') end
+        Wait(100)
+        fiverunner.measure('after')
+        ann:disconnect()
+        fiverunner.forget()
+        Wait(100)
+        expect(fiverunner.output()).toHaveLength(0)
+    end)`,
+      javascript(`const kept = new Map()
+function remember() { kept.set(kept.size, new Array(1000).fill('x')) }
+onNet('keep', () => {
+  const cycle = { bytes: new ArrayBuffer(100000) }
+  cycle.self = cycle
+  new Set([1])
+  remember()
+  setTimeout(() => {}, 60000)
+  emitNet('kept', source, 'text')
+})`),
+      ['ensure kept'],
+      { quickjs: await quickjsWasm(), onMeasure: (measure) => measured.push(measure) },
+    )
+    expect(outcomes(result)).toEqual([['measures', 'passed']])
+    const [before, after] = measured.map(({ resources }) => resources.kept!)
+    // Ten arrays of a thousand values stay, and the cycles of 100 kB each go.
+    expect(after!.heap - before!.heap).toBeGreaterThan(100_000)
+    expect(after!.heap - before!.heap).toBeLessThan(400_000)
+    expect(after!.timers - before!.timers).toBe(10)
+    expect(after!.sites.map(({ kind, count, size }) => [kind, count, size])).toEqual([
+      ['Map', 1, 10],
+      ['timeout', 10, 10],
+    ])
+    expect(after!.sites[0]!.site).toContain('kept/server.js:1')
+    expect(measured[1]!.fromClients.keep!.count).toBe(10)
+    expect(measured[1]!.toClients.kept).toMatchObject({ count: 10, largest: 6 })
+  })
+
+  it('counts nothing of what measuring takes for the watchdog', async () => {
+    const result = await run(
+      `it('measures', function()
+        for _ = 1, 20 do fiverunner.measure() end
+    end)`,
+      javascript(`const kept = []
+for (let i = 0; i < 100000; i++) kept.push({ i })`),
+      ['ensure kept'],
+      { quickjs: await quickjsWasm(), watchdog: { timeoutMs: 150 }, onMeasure: () => {} },
+    )
+    expect(outcomes(result)).toEqual([['measures', 'passed']])
+  })
+
+  it('lets go of the functions that scripts of JavaScript gave others, once they are collected', async () => {
+    const measured: Measure[] = []
+    const result = await run(
+      `it('measures', function()
+        fiverunner.measure()
+        for _ = 1, 20 do expect(exports.kept:later()).toBe(1) end
+        collectgarbage()
+        Wait(100)
+        fiverunner.measure()
+    end)`,
+      javascript(`exports('later', async () => 1)`),
+      ['ensure kept'],
+      { quickjs: await quickjsWasm(), onMeasure: (measure) => measured.push(measure) },
+    )
+    expect(outcomes(result)).toEqual([['measures', 'passed']])
+    const [before, after] = measured.map(({ resources }) => resources.kept!.references)
+    expect(after! - before!).toBeLessThan(3)
   })
 })

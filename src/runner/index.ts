@@ -8,6 +8,7 @@ export {
   type Failure,
   type FileResult,
   type Frame,
+  type Measure,
   type OutputLine,
   type Project,
   type RunOptions,

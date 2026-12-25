@@ -102,6 +102,16 @@ function TriggerEvent(eventName, ...)
     end)
 end
 
+function fiverunner.countHandlers()
+    local count = 0
+    for _, entry in pairs(eventHandlers) do
+        for _ in pairs(entry.handlers or {}) do
+            count = count + 1
+        end
+    end
+    return count
+end
+
 --[[ Helpers of each side ]]
 
 -- Errors and stack traces name values by the variables that hold them, so

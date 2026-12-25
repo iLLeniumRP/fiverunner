@@ -30,6 +30,7 @@ import quickjsModule from './quickjs/emscripten-module.mjs'
 import {
   unimplementedDiagnosis,
   type ResourceRuntime,
+  type RuntimeMeasure,
   type ScriptHost,
   type StackFrame,
 } from './runtime.ts'
@@ -246,6 +247,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
   #callRef!: QuickJSHandle
   #duplicateRef!: QuickJSHandle
   #deleteRef!: QuickJSHandle
+  #measure!: QuickJSHandle
   /** The functions that js/node.js gives the loader of ES modules, on servers. */
   #resolveImport: QuickJSHandle | undefined
   #builtinSource: QuickJSHandle | undefined
@@ -435,6 +437,29 @@ export class JavaScriptRuntime implements ResourceRuntime {
     return []
   }
 
+  measure(): RuntimeMeasure {
+    const vm = this.#vm
+    const counted = this.#call(this.#measure, 'measure')
+    // The references that the collection let go of are deleted by jobs.
+    this.#runJobs()
+    const { ctx, rt, memory } = vm as unknown as ContextInternals
+    const usage = memory.heapValueHandle(
+      this.#ffi.QTS_RuntimeComputeMemoryUsage(rt.value, ctx.value),
+    )
+    try {
+      // QuickJS cannot tell the size of its allocations as it makes them, but adds up what it uses.
+      const { memory_used_size: heap, obj_count: objects } = vm.dump(usage) as Record<
+        string,
+        number
+      >
+      const counts = JSON.parse(vm.getString(counted!)) as Omit<RuntimeMeasure, 'heap' | 'objects'>
+      return { heap: heap!, objects: objects!, ...counts }
+    } finally {
+      usage.dispose()
+      counted?.dispose()
+    }
+  }
+
   deserialize(): LuaValue {
     throw new Error('A JavaScript runtime deserializes its objects itself')
   }
@@ -464,6 +489,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
       this.#callRef,
       this.#duplicateRef,
       this.#deleteRef,
+      this.#measure,
       ...this.#sqlFunctions,
     ]) {
       handle.dispose()
@@ -492,6 +518,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
       handle.dispose()
     }
     vm.setProp(bridge, 'server', host.natives.client ? vm.false : vm.true)
+    vm.setProp(bridge, 'tracking', host.tracking === true ? vm.true : vm.false)
     const { ctx, memory, module } = vm as unknown as ContextInternals
     const runtimes = (module.runtimes ??= new Map())
     runtimes.set(ctx.value, this)
@@ -639,6 +666,7 @@ export class JavaScriptRuntime implements ResourceRuntime {
       this.#callRef = vm.getProp(bridge, 'callRef')
       this.#duplicateRef = vm.getProp(bridge, 'duplicateRef')
       this.#deleteRef = vm.getProp(bridge, 'deleteRef')
+      this.#measure = vm.getProp(bridge, 'measure')
       if (!host.natives.client) {
         this.#resolveImport = vm.getProp(bridge, 'resolveImport')
         this.#builtinSource = vm.getProp(bridge, 'builtinSource')

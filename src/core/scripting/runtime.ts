@@ -80,6 +80,33 @@ export interface ResourceRuntime extends NativeCaller {
   emitWarning(channel: string, message: string): void
   /** Runs `code` as consoles do: as a script, whose console says what it gives. */
   evaluate(code: string): void
+  /** Collects garbage, then measures what the scripts hold. */
+  measure(): RuntimeMeasure
+}
+
+/** What the scripts of a runtime hold, once what nothing holds was collected. */
+export interface RuntimeMeasure {
+  /** The bytes of their memory. */
+  readonly heap: number
+  /** Their objects, which only the runtime of JavaScript counts. */
+  readonly objects: number
+  /** Their timers, or their threads that wait. */
+  readonly timers: number
+  readonly ticks: number
+  /** The functions that they gave others. */
+  readonly references: number
+  readonly handlers: number
+  /** The maps, sets and timers of JavaScript by where the scripts created them, while the host tracks them. */
+  readonly sites: readonly MeasuredSite[]
+}
+
+/** The maps, the sets or the timers that a line of a script created. */
+export interface MeasuredSite {
+  readonly kind: 'Map' | 'Set' | 'timeout' | 'interval' | 'reference'
+  readonly site: string
+  /** How many there are, and how many entries they have together. */
+  readonly count: number
+  readonly size: number
 }
 
 /**
@@ -133,6 +160,8 @@ export interface ScriptHost {
   readonly files: FileSystem
   /** The directory of the resource in the files of the process. */
   readonly resourcePath: string
+  /** Whether scripts of JavaScript remember where they created their maps, sets and timers, for measure() to tell. */
+  readonly tracking?: boolean
   /** What hears of the lines of chunks, as LuaState.watchLines tells them, if anything does. */
   readonly lines?: (chunk: string, line: number) => void
   /** Reports a mistake in how a script uses FiveM that FiveRunner noticed. */
@@ -204,7 +233,7 @@ if results.n > 0 then print(table.unpack(results, 1, results.n)) end`
 /** Reads the entry points the FiveRunner scripts leave in their shared table. */
 const ENTRY_POINTS = `local fiverunner = ...
 return fiverunner.collect, fiverunner.resume, fiverunner.runFile, fiverunner.flush, fiverunner.walkStack,
-    fiverunner.callRef, fiverunner.duplicateRef, fiverunner.deleteRef`
+    fiverunner.callRef, fiverunner.duplicateRef, fiverunner.deleteRef, fiverunner.measure`
 
 function release(...values: LuaValue[]): void {
   for (const value of values) if (value instanceof LuaRef) value.release()
@@ -252,6 +281,7 @@ export class ScriptRuntime implements ResourceRuntime {
   #callRef: LuaRef | undefined
   #duplicateRef: LuaRef | undefined
   #deleteRef: LuaRef | undefined
+  #measure: LuaRef | undefined
   #resultAsObject: LuaRef | undefined
   /** What Citizen.ResultAsObject2 set to turn object results into Lua values. */
   #deserializer: LuaValue = null
@@ -402,7 +432,7 @@ export class ScriptRuntime implements ResourceRuntime {
   deserialize(bytes: Uint8Array): LuaValue {
     try {
       const [value = null] = this.state.call(callable(this.#deserializer), bytes)
-      return value
+      return value instanceof LuaRef ? this.state.returning(value) : value
     } catch (error) {
       if (!(error instanceof LuaError)) throw error
       this.#reportRoutineError('deserialization', error)
@@ -497,6 +527,19 @@ export class ScriptRuntime implements ResourceRuntime {
     this.host.trace(this.describeRoutineError(routine, error))
   }
 
+  measure(): RuntimeMeasure {
+    const [heap, timers, references, handlers] = this.state.call(this.#measure!).map(Number)
+    return {
+      heap: heap!,
+      objects: 0,
+      timers: timers!,
+      ticks: 0,
+      references: references!,
+      handlers: handlers!,
+      sites: [],
+    }
+  }
+
   trace(text: string): void {
     this.host.log('citizen-scripting-core', text)
   }
@@ -586,7 +629,7 @@ export class ScriptRuntime implements ResourceRuntime {
     state.run(exportsSource, SCHEDULER, hostTable)
     if (host.natives.client) state.run(nuiSource, SCHEDULER)
     state.run(statesSource, SCHEDULER, hostTable)
-    const [collect, resume, runFile, flush, walkStack, callRef, duplicateRef, deleteRef] =
+    const [collect, resume, runFile, flush, walkStack, callRef, duplicateRef, deleteRef, measure] =
       state.run(ENTRY_POINTS, '=fiverunner:entry', fiverunner)
     release(hostTable, fiverunner)
     this.#collect = functionRef(collect)
@@ -597,6 +640,7 @@ export class ScriptRuntime implements ResourceRuntime {
     this.#callRef = functionRef(callRef)
     this.#duplicateRef = functionRef(duplicateRef)
     this.#deleteRef = functionRef(deleteRef)
+    this.#measure = functionRef(measure)
     state.setGlobal('dofile', null)
     state.setGlobal('loadfile', null)
   }

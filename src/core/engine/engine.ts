@@ -60,6 +60,10 @@ export class Engine {
   readonly #options: EngineOptions
   readonly #javascript: QuickJSWASMModule | undefined
   readonly #clients: ResourceManager[] = []
+  /** What stops the frames of each client. */
+  readonly #frames = new Map<ResourceManager, () => void>()
+  /** How many clients the engine started, which names them. */
+  #started = 0
 
   private constructor(
     options: EngineOptions,
@@ -99,15 +103,17 @@ export class Engine {
    * Starts a client and connects it to the server with `identity`, as the
    * player that it then is. It joins as the clock moves on. Clients come in
    * the order their runtimes are ready, which names them, so that those of
-   * connections that run at once each have a name of their own.
+   * connections that run at once each have a name of their own. It gets all
+   * resources that the server gives clients, or those of `only`.
    */
   async connect(
     identity: PlayerIdentity = {},
     options: EngineProcessOptions = {},
+    { only, frameTime }: { only?: ReadonlySet<string>; frameTime?: number } = {},
   ): Promise<{ readonly client: ResourceManager; readonly player: Player }> {
     const start = this.clock.now
     const lua = await createRuntime(this.#options)
-    const name = `client ${this.#clients.length + 1}`
+    const name = `client ${++this.#started}`
     const client = createProcess(
       this.#options,
       this.clock,
@@ -118,8 +124,22 @@ export class Engine {
       withJavaScript(options, this.#javascript),
     )
     this.#clients.push(client)
-    this.clock.every(this.#options.clientFrameTime ?? CLIENT_FRAME_TIME, () => client.tick())
-    return { client, player: this.session.connect(client, identity) }
+    const interval = frameTime ?? this.#options.clientFrameTime ?? CLIENT_FRAME_TIME
+    this.#frames.set(
+      client,
+      this.clock.every(interval, () => client.tick()),
+    )
+    return { client, player: this.session.connect(client, identity, only) }
+  }
+
+  /** Ends the process of a client that left the server, whose frames stop. */
+  end(client: ResourceManager): void {
+    if (client.session !== undefined) throw new Error('The client is connected')
+    client.resetResources()
+    this.#frames.get(client)?.()
+    this.#frames.delete(client)
+    const index = this.#clients.indexOf(client)
+    if (index !== -1) this.#clients.splice(index, 1)
   }
 
   /** Moves the clock forward by `ms`, through the frames of the processes that are due. */

@@ -19,6 +19,8 @@ With `--watch`, it runs them again as files of the project change, until Ctrl+C.
 
 With `--junit <file>`, it also writes a JUnit report of the tests to the file, which the test summaries of CI read.
 
+With `--measure <file>`, `fiverunner.measure(label)` writes a line of JSON to the file and gives the same as a table: for each resource its heap, timers, event handlers and function references, for JavaScript also what each `Map` and `Set` holds and where the script created it; and since the last measurement the events, the state bags, the queries and the time of the scripts, with the rows of each table. What grows with each equal round of a test is never let go of. Times are of QuickJS and Lua on your machine: compare them only with each other.
+
 With `--coverage`, it counts the lines of Lua of your resources that the tests ran, on the server and on clients, and writes them to `coverage/lcov.info`, which editors and services such as Codecov read. JavaScript is not counted, and tests take longer.
 
 To run only some of them, give their paths, or the directories they are in:
@@ -58,6 +60,8 @@ A test file runs as a server script of a resource of its own, `fiverunner`, whic
 
 - `describe(name, fn)` groups tests, and may hold other describes.
 - `it(name, fn, timeout)` adds a test, which `test` adds too. A test fails if it does not end within its timeout: 5000 milliseconds, unless it gives its own.
+- `fiverunner.connect({ resources = {}, fps = 20 })` connects a player whose client starts none of the resources, or only those named, and runs fewer frames, so that a test takes many more players.
+- `fiverunner.forget()` forgets what processes printed and clients got so far, and ends the clients of players who left, for tests that run for hours.
 - `it.afterCrash(name, fn, timeout)` adds a test whose server starts after the one of the test before it was killed, as that test ended: no resource stopped, nobody left, and the clock is a minute on. It has the database that the killed server left, without what was in a transaction that was still open, and nothing else of it: KVP and written files start anew. `-t` with its name runs the test before it too.
 - `it.skip` and `describe.skip` skip tests. `it.only` and `describe.only` run tests alone: once a file marks a test with only, its other tests are skipped.
 - `beforeEach(fn)` and `afterEach(fn)` add hooks to the describe they are in, or to the file. A test runs after the `beforeEach` hooks of its describes, from the outermost in, and before their `afterEach` hooks, from the innermost out, the last added first. When a `beforeEach` hook fails, the test does not run, but the `afterEach` hooks do.

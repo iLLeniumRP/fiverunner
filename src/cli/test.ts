@@ -1,11 +1,11 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import type { FileSource } from '../core/engine/index.ts'
 import { compareUtf8 } from '../core/libc.ts'
 import { findTestFiles, openProject, type LocalProject } from '../node/project.ts'
 import { watchProject } from '../node/watch.ts'
-import { Coverage, fullName, runFile, type FileResult } from '../runner/index.ts'
+import { Coverage, fullName, runFile, type FileResult, type RunOptions } from '../runner/index.ts'
 import { junitReport } from './junit.ts'
 import type { CliHost } from './main.ts'
 import { Reporter } from './report.ts'
@@ -23,6 +23,7 @@ Options:
   -w, --watch        Run the tests again as files of the project change, until Ctrl+C
   --junit <file>     Write a JUnit report of the tests to the file
   --cfg <file>       On a server, run this file of the project instead of server.cfg
+  --measure <file>   Let tests call fiverunner.measure, and write what it measures to the file, a line of JSON each
   --coverage         Write the lines of Lua that the tests ran to coverage/lcov.info
   -h, --help         Show this help
 `
@@ -34,6 +35,8 @@ const LCOV = 'coverage/lcov.info'
 interface Reports {
   readonly junit: string | undefined
   readonly coverage: boolean
+  /** The file that measurements go to. */
+  readonly measure: string | undefined
   /** The file of the project that servers exec in place of server.cfg. */
   readonly cfg: string | undefined
   /** What the full names of the tests that run have in them. */
@@ -68,11 +71,13 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
   const paths = args.filter((arg) => !['-w', '--watch', '--coverage'].includes(arg))
   const junit = option(paths, '--junit')
   const cfg = option(paths, '--cfg')
+  const measure = option(paths, '--measure')
   const long = option(paths, '--test')
   const named = long === undefined ? option(paths, '-t') : long
   for (const [name, value, needs] of [
     ['--junit', junit, 'a file'],
     ['--cfg', cfg, 'a file'],
+    ['--measure', measure, 'a file'],
     ['--test', named, 'a text'],
   ] as const) {
     if (value === null) {
@@ -89,6 +94,7 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
     junit: junit ?? undefined,
     coverage: args.includes('--coverage'),
     cfg: cfg ?? undefined,
+    measure: measure ?? undefined,
     named: named ?? undefined,
   }
   if (!watching) return runTests(paths, reports, host)
@@ -115,7 +121,7 @@ export async function test(args: readonly string[], host: CliHost): Promise<numb
 /** Runs the tests of the project in the directory that the tool runs in, in `paths`, as test does once. */
 async function runTests(
   args: readonly string[],
-  { junit, coverage, cfg, named }: Reports,
+  { junit, coverage, cfg, measure, named }: Reports,
   host: CliHost,
 ): Promise<number> {
   const opened = openProject(host.cwd)
@@ -162,9 +168,27 @@ async function runTests(
   const reporter = new Reporter(host)
   const results: FileResult[] = []
   const lines = coverage ? new Coverage() : undefined
+  const measured = measure === undefined ? undefined : resolve(host.cwd, measure)
+  if (measured !== undefined) {
+    mkdirSync(dirname(measured), { recursive: true })
+    writeFileSync(measured, '')
+  }
   for (const path of paths) {
     if (results.length > 0) host.collect?.()
-    const result = await run(project, path, cfxlua, sqlite, quickjs, lines, named, host.collect)
+    const result = await run(project, path, {
+      cfxlua,
+      sqlite,
+      ...(quickjs === undefined ? {} : { quickjs }),
+      ...(lines === undefined ? {} : { coverage: lines }),
+      ...(named === undefined ? {} : { named }),
+      ...(host.collect === undefined ? {} : { collect: host.collect }),
+      ...(measured === undefined
+        ? {}
+        : {
+            onMeasure: (measure) =>
+              appendFileSync(measured, `${JSON.stringify({ file: path, ...measure })}\n`),
+          }),
+    })
     results.push(result)
     reporter.file(result)
   }
@@ -196,26 +220,10 @@ async function runTests(
 async function run(
   project: LocalProject,
   path: string,
-  cfxlua: WebAssembly.Module,
-  sqlite: WebAssembly.Module,
-  quickjs: WebAssembly.Module | undefined,
-  coverage: Coverage | undefined,
-  named: string | undefined,
-  collect: (() => void) | undefined,
+  options: Omit<RunOptions, 'project'>,
 ): Promise<FileResult> {
   try {
-    return await runFile(
-      { path, source: project.source.read(path) },
-      {
-        cfxlua,
-        sqlite,
-        project,
-        ...(quickjs === undefined ? {} : { quickjs }),
-        ...(coverage === undefined ? {} : { coverage }),
-        ...(named === undefined ? {} : { named }),
-        ...(collect === undefined ? {} : { collect }),
-      },
-    )
+    return await runFile({ path, source: project.source.read(path) }, { ...options, project })
   } catch (error) {
     const message = `FiveRunner failed to run the file: ${error instanceof Error ? error.message : String(error)}`
     return { path, tests: [], failure: { message, frames: [] }, output: [] }

@@ -1,6 +1,11 @@
 import { Hook } from '../hook.ts'
 import { JavaScriptRuntime } from '../scripting/javascript.ts'
-import { ScriptRuntime, type ResourceRuntime, type ScriptHost } from '../scripting/runtime.ts'
+import {
+  ScriptRuntime,
+  type ResourceRuntime,
+  type RuntimeMeasure,
+  type ScriptHost,
+} from '../scripting/runtime.ts'
 import type { RegisteredNative } from '../natives/index.ts'
 import { typeInfo } from '../natives/types.ts'
 import { NativeContext } from './context.ts'
@@ -289,6 +294,11 @@ export class Resource {
     }
   }
 
+  /** Measures what each runtime of the resource holds, once garbage was collected. */
+  measure(): RuntimeMeasure[] {
+    return this.runtimes.map((runtime) => this.enter(() => runtime.measure(), runtime))
+  }
+
   /** Says which entries of the resource's manifest have plural names, which FiveM does not read. */
   #diagnosePlurals(): void {
     for (const [[key, value, location], singular] of pluralEntries(this.#metadata)) {
@@ -512,6 +522,7 @@ export class Resource {
       database: () => manager.oxmysql?.scriptClient(),
       ...(manager.nodeSqlite === undefined ? {} : { sqlite: manager.nodeSqlite }),
       ...(manager.lines === undefined ? {} : { lines: manager.lines }),
+      ...(manager.tracking ? { tracking: true } : {}),
       diagnose: (message) => manager.output.diagnose(name, message),
       submitBoundary: (which, id) => manager.submitBoundary(which, id),
       formatStackTrace: () => manager.formatStackTrace(null) ?? '',

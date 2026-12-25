@@ -487,7 +487,7 @@ RegisterNetEvent('fiverunner:result', function(request, ok, values)
 end)
 
 -- What players are, by the types of what the identities of players have.
-local IDENTITY = { name = 'string', guid = 'string', endpoint = 'string', identifiers = 'table', tokens = 'table', card = 'table' }
+local IDENTITY = { name = 'string', guid = 'string', endpoint = 'string', identifiers = 'table', tokens = 'table', card = 'table', resources = 'table', fps = 'number' }
 
 -- A player that connected, by its id on the server and its name.
 local Player = {}
@@ -495,8 +495,9 @@ Player.__index = Player
 
 -- Connects a player, as its identity says: its name, its guid, the
 -- endpoint it connects from, its identifiers and tokens, which are lists
--- of strings, and what it answers the cards of deferrals with. Returns the
--- player once its client started the resources of the server, or nil and
+-- of strings, what it answers the cards of deferrals with, the only
+-- resources that its client starts, all by default, and the frames that the
+-- client runs a second, 60 by default. Returns the player once its client started the resources of the server, or nil and
 -- why the server refused it.
 function fiverunner.connect(identity)
     if identity ~= nil then
@@ -504,7 +505,7 @@ function fiverunner.connect(identity)
         for key, value in next, identity do
             local expected = IDENTITY[key]
             if expected == nil then
-                raise(string_format('players have a name, a guid, an endpoint, identifiers, tokens and a card, not %s', show(key)))
+                raise(string_format('players have a name, a guid, an endpoint, identifiers, tokens, a card, resources and fps, not %s', show(key)))
             end
             if type(value) ~= expected then
                 raise(string_format('the %s of a player is a %s, not a %s', key, expected, type(value)))
@@ -685,6 +686,23 @@ end
 -- in the order they first registered for them, those of tests left out.
 function fiverunner.events()
     return ask('events')
+end
+
+-- Measures what the resources of the server hold, with what clients got, the
+-- queries and the time of the scripts since the last measurement, and gives
+-- it, once the runner is told to measure.
+function fiverunner.measure(label)
+    if label ~= nil then
+        checkArgument('fiverunner.measure', 1, label, 'string')
+    end
+    return ask('measure', { label = label }) or raise('tests measure only when fiverunner test runs with --measure')
+end
+
+-- Forgets what the runner kept of what processes printed and clients got,
+-- and ends the processes of the clients that left, so that long tests with
+-- many players take no more and more memory.
+function fiverunner.forget()
+    ask('forget')
 end
 
 -- Calls `check` at each tick until it returns something truthy, and

@@ -18,17 +18,20 @@ import {
   type MsgpackObject,
   type PackedValue,
 } from '../core/engine/msgpack.ts'
-import { LuaFatalError, type WatchdogOptions } from '../core/lua/index.ts'
+import { excuse, LuaFatalError, type WatchdogOptions } from '../core/lua/index.ts'
 import { LuaVector } from '../core/lua/values.ts'
 import { defineNative, type ResultType } from '../core/natives/index.ts'
 import { typeInfo, type NativePointer } from '../core/natives/types.ts'
 import { SqliteClient } from '../core/db/client.ts'
 import { UTC } from '../core/scripting/time.ts'
 import type { Coverage } from './coverage.ts'
+import type { DatabaseClient } from '../core/db/client.ts'
 import client from './lua/client.lua?raw'
 import harness from './lua/harness.lua?raw'
+import { Measurement, type Measure } from './measure.ts'
 import { LineOutput, type OutputLine } from './output.ts'
 
+export type { Measure } from './measure.ts'
 export type { OutputLine } from './output.ts'
 
 /** The name of the resource that runs the tests, which projects cannot have one of. */
@@ -131,6 +134,8 @@ export interface RunOptions {
   readonly coverage?: Coverage
   /** What interrupts the scripts of tests that run too long without returning: 5 seconds by default. */
   readonly watchdog?: WatchdogOptions
+  /** Called with what fiverunner.measure measures, which tests may call only then, as it takes time to count. */
+  readonly onMeasure?: (measure: Measure) => void
   /** Called with each line that the processes of a server print, as they print it. */
   readonly onLine?: (line: OutputLine) => void
 }
@@ -333,7 +338,8 @@ class World {
   readonly #answers: { status?: number; body?: string }[] = []
   /** The connections that tests asked for, in the order they asked. */
   readonly #connections: Connection[] = []
-  readonly #received: Received[] = []
+  #received: Received[] = []
+  readonly #measurement: Measurement | undefined
   /** What the server failed with, if it crashed. */
   crash: Failure | undefined
   /** When its wall clock started. */
@@ -348,8 +354,10 @@ class World {
     file: string,
     test: number | undefined,
     epoch: number,
+    measurement: Measurement | undefined,
   ) {
     this.#epoch = epoch
+    this.#measurement = measurement
     this.engine = engine
     this.output = output
     this.#pending = pending
@@ -384,6 +392,8 @@ class World {
       },
     )
     const sqlite = options.sqlite === undefined ? undefined : sqliteDatabase(options.sqlite)
+    let measurement: Measurement | undefined
+    let connected: DatabaseClient | undefined
     const { coverage } = options
     const lines =
       coverage === undefined
@@ -405,6 +415,7 @@ class World {
       output: ({ name }) => output.of(name),
       server: {
         ...lines,
+        ...(options.onMeasure === undefined ? {} : { tracking: true }),
         files: options.project.files(),
         natives: [call],
         timeZone: UTC,
@@ -425,12 +436,19 @@ class World {
                     if (client instanceof SqliteClient) world!.#database = client
                   }),
                 )
-                return opened
+                if (measurement === undefined) return opened
+                return opened.then((client) => {
+                  connected = client
+                  return measurement!.counting(client)
+                })
               },
             }),
       },
     })
-    world = new World(engine, output, pending, options, file.path, test, epoch)
+    if (options.onMeasure !== undefined) {
+      measurement = new Measurement(engine, () => connected, TEST_RESOURCE)
+    }
+    world = new World(engine, output, pending, options, file.path, test, epoch, measurement)
     world.#survive(() => {
       const { server } = engine
       server.scanResources()
@@ -477,6 +495,7 @@ class World {
       // What settles meanwhile, such as the answers of NUI callbacks, settles before the next frame.
       await Promise.allSettled(this.#pending.splice(0))
       this.#survive(() => this.engine.advance(Math.min(SERVER_FRAME_TIME, timeout - clock.now)))
+      this.#measurement?.ticked()
     }
   }
 
@@ -564,6 +583,29 @@ class World {
             .map(({ channel, text }) => `[${channel}] ${text.replace(/\^\d/g, '')}`),
         )
       }
+      case 'measure': {
+        const { onMeasure } = this.#options
+        if (onMeasure === undefined || this.#measurement === undefined) return pack(null)
+        const { label } = fields(args)
+        const measure = excuse(() =>
+          this.#measurement!.take(label === undefined ? '' : text(label)),
+        )
+        onMeasure(measure)
+        return pack(measure as unknown as PackedValue)
+      }
+      case 'forget': {
+        this.#received = []
+        this.output.clear()
+        for (const connection of this.#connections) {
+          const { player, client } = connection
+          connection.messages.length = 0
+          // Clients that left take memory and frames until their processes end.
+          if (client === undefined || player?.state !== 'dropped') continue
+          connection.client = undefined
+          this.#actions.push(() => this.#survive(() => this.engine.end(client)))
+        }
+        return pack(null)
+      }
       case 'nuiMessages': {
         const { id, resource } = fields(args)
         const { messages } = this.#connectionOf(count(id))
@@ -637,6 +679,9 @@ class World {
   #connect(args: unknown): number {
     const { identity: given, answer } = fields(args)
     const identity = identityOf(given ?? [])
+    const { resources, fps } = fields(given ?? [])
+    const only =
+      resources === undefined ? undefined : new Set([...list(resources).map(text), TEST_RESOURCE])
     const connection: Connection = {
       process: `client ${this.#connections.length + 1}`,
       player: undefined,
@@ -647,10 +692,17 @@ class World {
     this.#connections.push(connection)
     this.#actions.push(async () => {
       const watchdog = this.#options.watchdog ?? WATCHDOG
-      const { client, player } = await this.engine.connect(identity, {
-        watchdog,
-        ...(this.engine.server.lines === undefined ? {} : { lines: this.engine.server.lines }),
-      })
+      const { client, player } = await this.engine.connect(
+        identity,
+        {
+          watchdog,
+          ...(this.engine.server.lines === undefined ? {} : { lines: this.engine.server.lines }),
+        },
+        {
+          ...(only === undefined ? {} : { only }),
+          ...(fps === undefined ? {} : { frameTime: 1000 / Number(fps) }),
+        },
+      )
       connection.player = player
       connection.client = client
       client.nui!.onMessage.connect((resource, json) => {
@@ -660,6 +712,7 @@ class World {
         // The events of the resource that runs the tests are its own.
         if (source.startsWith('net:') && !name.startsWith(`${TEST_RESOURCE}:`)) {
           this.#received.push({ player, name, payload })
+          this.#measurement?.received(name, payload)
         }
       })
     })
@@ -713,6 +766,11 @@ class Output {
   /** Where the process `process` writes. */
   of(process: string): ProcessOutput {
     return this.#writer.of(process)
+  }
+
+  /** Forgets the lines so far. */
+  clear(): void {
+    this.#lines.length = 0
   }
 
   /** The lines, then what the processes printed after their last line breaks, as lines of their own. */

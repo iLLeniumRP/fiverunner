@@ -301,7 +301,7 @@
 
   function makeRefFunction(fn) {
     const index = nextReference++
-    references.set(index, { fn, holders: 0 })
+    references.set(index, { fn, holders: 0, site: host.tracking ? siteOf() : '' })
     return canonicalizeRef(index)
   }
 
@@ -313,7 +313,8 @@
   /** A function that calls the function of a reference of another runtime. */
   function proxyOfRef(ref) {
     const invoker = GetInvokingResource()
-    return function (...args) {
+    DuplicateFunctionReference(ref)
+    const proxy = function (...args) {
       let results = null
       try {
         const packed = host.invokeFunctionReference(ref, pack(args).buffer)
@@ -344,7 +345,12 @@
       }
       return result
     }
+    held.register(proxy, ref)
+    return proxy
   }
+
+  /** Lets go of the references of proxies that were collected, as FiveM's runtime does. */
+  const held = new FinalizationRegistry((ref) => DeleteFunctionReference(ref))
 
   host.callRef = (index, args) => {
     const reference = references.get(index)
@@ -767,7 +773,9 @@
       throw new TypeError(`Callback must be a function. Received ${callback}`)
     }
     const id = nextTimer++
-    pending.set(id, { callback, args, interval: delayOf(delay), last: host.clock(), once })
+    const timer = { callback, args, interval: delayOf(delay), last: host.clock(), once }
+    if (host.tracking) timer.site = siteOf()
+    pending.set(id, timer)
     return new Timeout(id)
   }
 
@@ -846,6 +854,101 @@
     let next = Infinity
     for (const timer of pending.values()) next = Math.min(next, timer.last + timer.interval)
     return next
+  }
+
+  /* What the runner measures of the scripts of a resource. */
+
+  /**
+   * Has QuickJS collect cycles, which it does by itself once its allocations grew by half since it
+   * last did: cycles that nothing holds make it, until the first of them is gone.
+   */
+  function collectGarbage() {
+    const cycle = () => {
+      const object = {}
+      object.self = object
+      return object
+    }
+    const first = new WeakRef(cycle())
+    while (first.deref() !== undefined) for (let i = 0; i < 1000; i++) cycle()
+  }
+
+  host.measure = () => {
+    collectGarbage()
+    const count = (tables) => {
+      let sum = 0
+      for (const table of tables) for (const list of table.values()) sum += list.length
+      return sum
+    }
+    const sites = new Map()
+    const at = (kind, site) => {
+      const key = `${kind} ${site}`
+      if (!sites.has(key)) sites.set(key, { kind, site, count: 0, size: 0 })
+      return sites.get(key)
+    }
+    if (host.tracking) {
+      for (const [reference, { kind, site }] of tracked) {
+        const collection = reference.deref()
+        if (collection === undefined) {
+          tracked.delete(reference)
+          continue
+        }
+        const entry = at(kind, site)
+        entry.count++
+        entry.size += collection.size
+      }
+      for (const timer of pending.values()) {
+        const entry = at(timer.once ? 'timeout' : 'interval', timer.site)
+        entry.count++
+        entry.size++
+      }
+      for (const { site } of references.values()) at('reference', site).count++
+    }
+    return JSON.stringify({
+      timers: pending.size,
+      ticks: tickers.size,
+      references: references.size,
+      handlers: count([listeners, rawListeners]),
+      sites: [...sites.values()],
+    })
+  }
+
+  /** The collections of the scripts, while the host tracks them, with where they were created. */
+  const tracked = new Map()
+  let purgeAt = 4096
+
+  /** Where the scripts called what calls this: the first two frames that are theirs. */
+  function siteOf() {
+    const frames = []
+    for (const line of new Error().stack.split('\n')) {
+      if (line.includes('citizen:/') || !line.includes('(')) continue
+      frames.push(line.trim().replace(/^at /, ''))
+      if (frames.length === 2) break
+    }
+    return frames.join(' < ')
+  }
+
+  if (host.tracking) {
+    for (const name of ['Map', 'Set']) {
+      const Base = global[name]
+      const Tracked = new Proxy(Base, {
+        construct(target, args, newTarget) {
+          const collection = Reflect.construct(target, args, newTarget)
+          const site = siteOf()
+          // Those of FiveRunner's own scripts are none of the resource.
+          if (site === '') return collection
+          tracked.set(new WeakRef(collection), { kind: name, site })
+          if (tracked.size >= purgeAt) {
+            for (const reference of tracked.keys()) {
+              if (reference.deref() === undefined) tracked.delete(reference)
+            }
+            purgeAt = Math.max(4096, tracked.size * 2)
+          }
+          return collection
+        },
+      })
+      Base.prototype.constructor = Tracked
+      global[name] = Tracked
+    }
   }
 
   global.global = global

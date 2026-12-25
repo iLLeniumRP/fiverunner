@@ -10,6 +10,8 @@
 ---@field identifiers? string[]
 ---@field tokens? string[]
 ---@field card? table What the player answers the adaptive cards of deferrals with
+---@field resources? string[] The only resources that its client starts: all by default
+---@field fps? integer The frames that its client runs a second: 60 by default
 
 ---@class Player
 ---@field id integer The id of the player on the server, its source
@@ -118,6 +120,14 @@ function fiverunner.events() end
 ---@param timeout? integer In milliseconds
 ---@return T
 function fiverunner.waitFor(check, timeout) end
+
+--- Measures what the resources of the server hold, and what happened since the last measurement, when the runner runs with --measure.
+---@param label? string
+---@return table
+function fiverunner.measure(label) end
+
+--- Forgets what processes printed and clients got so far, and ends the processes of the clients that left.
+function fiverunner.forget() end
 
 --- Has `fn` run in place of a native on the server, for every resource, for the rest of the test.
 ---@param name string

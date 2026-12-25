@@ -189,7 +189,7 @@ it('c', function() fiverunner.connect({ identifiers = { 1 } }) end)
 it('d', function() fiverunner.connect(1) end)
 it('e', function() fiverunner.connect({ tokens = 'x' }) end)`)
     expect(outcomes(result).map(([, , message]) => message)).toEqual([
-      '@fiverunner/tests/x.test.lua:1: players have a name, a guid, an endpoint, identifiers, tokens and a card, not "nam"',
+      '@fiverunner/tests/x.test.lua:1: players have a name, a guid, an endpoint, identifiers, tokens, a card, resources and fps, not "nam"',
       '@fiverunner/tests/x.test.lua:2: the name of a player is a string, not a number',
       '@fiverunner/tests/x.test.lua:3: the identifiers of a player are strings, not number',
       "@fiverunner/tests/x.test.lua:4: bad argument #1 to 'fiverunner.connect' (table expected, got number)",

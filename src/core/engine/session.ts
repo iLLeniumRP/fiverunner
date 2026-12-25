@@ -1,4 +1,5 @@
 import { sha1 } from '../db/hash.ts'
+import { Hook } from '../hook.ts'
 import { Deferral } from './deferrals.ts'
 import type { ResourceManager } from './manager.ts'
 import { ManifestError } from './manifest.ts'
@@ -117,6 +118,8 @@ export class Player {
   readonly endpoint: string
   /** The round-trip time to the client, in milliseconds as ENet measures it, which hosts may set. */
   ping = 0
+  /** The only resources that the client downloads, or undefined for those that the server gives clients. */
+  readonly only: ReadonlySet<string> | undefined
   /** When the server first heard from the client, in whole milliseconds by its clock. */
   readonly firstSeen: number
   #netId: number
@@ -130,7 +133,14 @@ export class Player {
   #slot: number | undefined
 
   /** @internal Players come from Session.connect. */
-  constructor(session: Session, client: ResourceManager, netId: number, identity: PlayerIdentity) {
+  constructor(
+    session: Session,
+    client: ResourceManager,
+    netId: number,
+    identity: PlayerIdentity,
+    only: ReadonlySet<string> | undefined,
+  ) {
+    this.only = only
     this.session = session
     this.client = client
     this.temporaryNetId = netId
@@ -283,6 +293,8 @@ export class Player {
  */
 export class Session {
   readonly server: ResourceManager
+  /** Runs as the server sends a key of a state bag to a client, with the bag, the key and its data, for embedders to watch. */
+  readonly onSendStateBag = new Hook<[bag: string, key: string, data: Uint8Array]>()
   /** The players, connecting or joined, in the order they connected. */
   readonly #players: Player[] = []
   /** The players by all the net ids they had, as FiveM's server keeps them: temporary ones too. */
@@ -320,12 +332,18 @@ export class Session {
   /**
    * Connects a client to the server, with a temporary net id. The server
    * drops the player that has its GUID, as FiveM's does to reconnect, and
-   * triggers playerConnecting for it at its next tick.
+   * triggers playerConnecting for it at its next tick. A client given
+   * `only` downloads no other resources, where FiveM's download them all.
    */
-  connect(client: ResourceManager, identity: PlayerIdentity = {}): Player {
+  connect(
+    client: ResourceManager,
+    identity: PlayerIdentity = {},
+    only?: ReadonlySet<string>,
+  ): Player {
     if (client.side !== 'client') throw new Error('Only clients connect to servers')
     if (client.session !== undefined) throw new Error('The client is connected already')
-    const player = new Player(this, client, TEMPORARY_NET_IDS + this.#temporaryNetIds++, identity)
+    const netId = TEMPORARY_NET_IDS + this.#temporaryNetIds++
+    const player = new Player(this, client, netId, identity, only)
     const old = this.#players.find(({ guid }) => guid === player.guid)
     if (old !== undefined) {
       this.drop(old, 'Reconnecting', SERVER_DROP_RESOURCE, DropReason.clientReplaced)
@@ -625,6 +643,7 @@ export class Session {
     // entities, which also route to -1, which FiveM's server sends nothing to.
     const player = this.#slots.get(slot)
     if (player === undefined) return
+    this.onSendStateBag.run(bag, key, data)
     const bytes = new Uint8Array(data)
     // Clients of FiveM take what their server sends as from its peer 0.
     player.client.receive(() => player.client.states.receive(0, bag, key, bytes))
@@ -749,6 +768,7 @@ export class Session {
       const resources = this.server
         .resourcesForClients()
         .filter(({ name }) => only === undefined || name === only)
+        .filter(({ name }) => player.only?.has(name) !== false)
       const names = resources.map(({ name }) => `${name} `).join('')
       client.trace('citizen-legacy-net-resources', `Required resources: ${names}\n`)
       const added: Resource[] = []
